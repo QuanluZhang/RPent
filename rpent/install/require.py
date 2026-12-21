@@ -28,15 +28,24 @@ class MissingComponentError(ImportError):
     """An optional module is missing from the current environment."""
 
 
+def _format_selector(component: str) -> str:
+    for kind in ("robot", "sim", "model", "tool", "infra"):
+        pfx = f"{kind}-"
+        if component.startswith(pfx):
+            return f"--{kind} {component[len(pfx) :]}"
+    return f"--robot {component}"
+
+
 def _install_hint(
     component: str,
     venv: Path | None,
     fingerprint: dict[str, Any] | None,
 ) -> str:
+    selector = _format_selector(component)
     if fingerprint is None:
         return (
             f"install component {component!r} from an RPent checkout with "
-            f"`./rpent-install.sh install {component}`"
+            f"`rpent install {selector}`"
         )
     venv_flag = f" --venv {venv}" if venv is not None else ""
     raw_targets = fingerprint.get("targets")
@@ -47,18 +56,18 @@ def _install_hint(
     )
     raw_components = fingerprint.get("components")
     installed_components = raw_components if isinstance(raw_components, dict) else {}
+    target_selectors = " ".join(_format_selector(t) for t in targets)
     if targets and component in installed_components:
         return (
             f"component {component!r} belongs to this environment; rerun "
-            f"`rpent-install install {' '.join(targets)}{venv_flag}` to "
-            "repair it"
+            f"`rpent install {target_selectors}{venv_flag}` to repair it"
         )
     installed = ", ".join(targets) or "no recorded components"
-    combined = " ".join([*targets, component])
+    combined = " ".join([target_selectors, selector]).strip()
     return (
         f"this environment was installed for {installed}; install {component!r} "
-        f"in its own environment with `rpent-install install {component}`, or "
-        f"rebuild this environment with `rpent-install install {combined}"
+        f"in its own environment with `rpent install {selector}`, or "
+        f"rebuild this environment with `rpent install {combined}"
         f"{venv_flag} --force`"
     )
 

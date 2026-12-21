@@ -146,8 +146,8 @@ def runtime_platform() -> str:
 
 def current_venv() -> Path | None:
     """Return the active virtual environment, or ``None``."""
-    if os.environ.get("RPENT_INSTALL_BOOTSTRAP") == "1":
-        caller_venv = os.environ.get("RPENT_CALLER_VENV")
+    if os.environ.get("_RPENT_BOOTSTRAP") == "1":
+        caller_venv = os.environ.get("_RPENT_CALLER_VENV")
         if caller_venv and (Path(caller_venv) / "pyvenv.cfg").is_file():
             return Path(caller_venv)
         return None
@@ -435,7 +435,6 @@ def install(
         planner_dependencies=planner,
     )
     uv = find_uv()
-    replaced = _prepare_destination(destination, resolution, force=force)
     cmd_env = apply_mirror_env(
         os.environ,
         use_mirror=use_mirror,
@@ -443,6 +442,7 @@ def install(
     )
     if torch_backend:
         cmd_env["UV_TORCH_BACKEND"] = torch_backend
+    replaced = _prepare_destination(destination, resolution, force=force)
 
     created = False
     try:
@@ -604,7 +604,8 @@ def install(
             joined = ", ".join(external)
             print(
                 f"note: {joined} install(s) the RPent RPC adapter only; "
-                "run the model runtime/server in its own environment"
+                "run the model runtime/server in its own environment "
+                "(see the corresponding model/simulator guide in docs for setup)."
             )
         print(f"installation fingerprint: {written}")
     return fingerprint

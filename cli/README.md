@@ -1,19 +1,24 @@
-# rpent-cli
+# `rpent-cli`
 
-Zero-dependency global CLI launcher for [RPent](https://github.com/RLinf/RPent).
+Offline, zero-dependency launcher for the unified `rpent` CLI. It uses an
+in-tree PEP 517 backend (`requires = []`), so installing it requires zero
+network access and works before any robot virtual environment exists.
 
-Install once outside your robot virtual environments so `rpent` is available
-before any `.venv-*` exists and stays in sync with your current checkout:
-
-```bash
-uv tool install ./cli      # or: pip install ./cli
-```
-
-Then run RPent commands inside a checkout (or with `RPENT_REPO_ROOT` set):
+## Install (once)
 
 ```bash
-rpent install --robot libero --venv .venv-libero
-rpent doctor --venv .venv-libero
-rpent --venv .venv-libero --robot libero --suite libero_spatial --task 0 --seed 0
-rpent --venv .venv-libero check-llm --planner api --model anthropic:claude-opus-4-8
+uv tool install ./cli
 ```
+
+Or run without installing globally:
+
+```bash
+uvx --from ./cli rpent <command> [options]
+```
+
+> Do not run `pip install ./cli` inside an RPent virtual environment — that
+> environment already provides the full `rpent` command.
+
+Command logic runs directly from your active RPent checkout (`rpent/cli/entry.py`)
+or `RPENT_REPO_ROOT`, so normal `git pull` updates take effect immediately;
+you only need to reinstall `./cli` when files under `cli/` change.

@@ -47,10 +47,16 @@ def _parser() -> argparse.ArgumentParser:
         f"{planner}: {seconds}s" for planner, seconds in DEFAULT_TIMEOUT_S.items()
     )
     parser = argparse.ArgumentParser(
-        prog="rpent-check-llm",
+        prog="rpent check-llm",
         description=(
             "Check that the configured LLM backend answers a minimal request."
         ),
+    )
+    parser.add_argument(
+        "--venv",
+        metavar="DIR",
+        default=None,
+        help="Run inside this RPent virtual environment without manual activation.",
     )
     parser.add_argument(
         "--planner",

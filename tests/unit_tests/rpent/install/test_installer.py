@@ -34,6 +34,8 @@ def _write_repo(tmp_path: Path) -> Path:
         '[project.optional-dependencies]\nplanner = ["httpx"]\n',
         encoding="utf-8",
     )
+    (tmp_path / "rpent/cli").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "rpent/cli/entry.py").write_text("# stub\n", encoding="utf-8")
     (tmp_path / "components/infra/a").mkdir(parents=True)
     (tmp_path / "components/infra/a/component.toml").write_text(
         'schema = 2\nname = "infra-a"\nprobe = "json"\ndependencies = []\n',
@@ -199,19 +201,19 @@ def test_current_venv_prefers_virtual_env_and_skips_bootstrap_cache(
     active = _fake_venv(tmp_path / "active")
     cache = _fake_venv(tmp_path / "uv-cache")
     monkeypatch.setenv("VIRTUAL_ENV", str(cache))
-    monkeypatch.setenv("RPENT_INSTALL_BOOTSTRAP", "1")
-    monkeypatch.setenv("RPENT_CALLER_VENV", str(active))
+    monkeypatch.setenv("_RPENT_BOOTSTRAP", "1")
+    monkeypatch.setenv("_RPENT_CALLER_VENV", str(active))
     assert installer.current_venv() == active
 
-    monkeypatch.setenv("RPENT_CALLER_VENV", "")
+    monkeypatch.setenv("_RPENT_CALLER_VENV", "")
     assert installer.current_venv() is None
 
 
 def test_cli_list_and_check(tmp_path, capsys):
     repo = _write_repo(tmp_path / "repo")
-    assert install_cli.main(["--root", str(repo), "list"]) == 0
+    assert install_cli.main(["list", "--root", str(repo)]) == 0
     assert "infra-a" in capsys.readouterr().out
-    assert install_cli.main(["--root", str(repo), "check", "--all"]) == 0
+    assert install_cli.main(["check", "--all", "--root", str(repo)]) == 0
     assert "infra-a: ok" in capsys.readouterr().out
 
 
@@ -581,7 +583,7 @@ def test_cli_doctor_fingerprint_and_argument_errors(tmp_path, monkeypatch, capsy
 
     assert (
         install_cli.main(
-            ["--root", str(repo), "doctor", "--venv", str(venv), "--fingerprint"]
+            ["doctor", "--root", str(repo), "--venv", str(venv), "--fingerprint"]
         )
         == 0
     )
@@ -595,19 +597,25 @@ def test_cli_doctor_fingerprint_and_argument_errors(tmp_path, monkeypatch, capsy
     empty = _fake_venv(tmp_path / ".venv-empty")
     assert (
         install_cli.main(
-            ["--root", str(repo), "doctor", "--venv", str(empty), "--fingerprint"]
+            ["doctor", "--root", str(repo), "--venv", str(empty), "--fingerprint"]
         )
         == 1
     )
     assert "no installation fingerprint" in capsys.readouterr().err
 
     monkeypatch.setattr(install_cli, "current_venv", lambda: None)
-    assert install_cli.main(["--root", str(repo), "doctor"]) == 2
+    assert install_cli.main(["doctor", "--root", str(repo)]) == 2
     assert "no active virtualenv" in capsys.readouterr().err
 
-    assert install_cli.main(["--root", str(repo), "check", "--all", "infra-a"]) == 2
-    assert install_cli.main(["--root", str(repo), "check"]) == 2
-    assert install_cli.main(["--root", str(repo), "check", "infra-missing"]) == 1
+    assert (
+        install_cli.main(["check", "--root", str(repo), "--all", "--infra", "a"]) == 2
+    )
+    assert install_cli.main(["check", "--root", str(repo)]) == 2
+    assert install_cli.main(["check", "--root", str(repo), "--infra", "missing"]) == 1
+    # Positional component IDs are removed.
+    with pytest.raises(SystemExit) as pos_exc:
+        install_cli.main(["check", "--root", str(repo), "infra-a"])
+    assert pos_exc.value.code == 2
 
 
 def test_install_rejects_broken_venv_without_python_and_preserves_directory(
@@ -687,10 +695,11 @@ def test_install_python_flag_and_doctor_fingerprint_outside_checkout(
     assert (
         install_cli.main(
             [
+                "install",
                 "--root",
                 str(repo),
-                "install",
-                "infra-a",
+                "--infra",
+                "a",
                 "--python",
                 "3.11",
                 "--venv",
@@ -705,7 +714,6 @@ def test_install_python_flag_and_doctor_fingerprint_outside_checkout(
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.chdir(outside)
-    monkeypatch.delenv("RPENT_DEFAULT_ROOT", raising=False)
     assert install_cli.main(["doctor", "--venv", str(venv), "--fingerprint"]) == 0
     assert "python: 3.11.9" in capsys.readouterr().out
 
@@ -829,10 +837,11 @@ def test_install_no_probe_skips_import_probes_but_writes_fingerprint(
     assert (
         install_cli.main(
             [
+                "install",
                 "--root",
                 str(repo),
-                "install",
-                "infra-a",
+                "--infra",
+                "a",
                 "--venv",
                 str(venv),
                 "--no-probe",
@@ -863,22 +872,47 @@ def test_cli_orthogonal_flags_use_mirror_and_external_runtime_note(
         encoding="utf-8",
     )
 
-    assert install_cli.main(["--root", str(repo), "list"]) == 0
+    assert install_cli.main(["list", "--root", str(repo)]) == 0
     listed = capsys.readouterr().out
     assert "model-remote" in listed and "[external runtime]" in listed
 
-    # Empty install without positional or orthogonal selectors returns exit code 2.
-    assert install_cli.main(["--root", str(repo), "install"]) == 2
-    assert "name at least one component" in capsys.readouterr().err
+    # Empty install without selectors returns exit code 2.
+    assert install_cli.main(["install", "--root", str(repo)]) == 2
+    assert "pass at least one selector" in capsys.readouterr().err
+
+    # Cross-kind prefixed IDs fail loudly instead of silently double-prefixing.
+    assert (
+        install_cli.main(["install", "--root", str(repo), "--robot", "sim-demo"]) == 1
+    )
+    assert "pass --sim demo instead" in capsys.readouterr().err
+
+    # --env alias is removed.
+    with pytest.raises(SystemExit) as env_exc:
+        install_cli.main(["install", "--root", str(repo), "--env", "demo"])
+    assert env_exc.value.code == 2
+
+    # Positional component IDs are removed.
+    with pytest.raises(SystemExit) as pos_exc:
+        install_cli.main(["install", "--root", str(repo), "robot-demo"])
+    assert pos_exc.value.code == 2
+
+    # check --use-mirror requires --resolve instead of silently ignoring.
+    assert (
+        install_cli.main(
+            ["check", "--root", str(repo), "--robot", "demo", "--use-mirror"]
+        )
+        == 2
+    )
+    assert "--use-mirror requires --resolve" in capsys.readouterr().err
 
     # Check supports orthogonal selectors, rejects --all combined with selectors,
     # and forwards mirror env when --resolve --use-mirror is passed.
     assert (
         install_cli.main(
             [
+                "check",
                 "--root",
                 str(repo),
-                "check",
                 "--all",
                 "--robot",
                 "demo",
@@ -891,10 +925,10 @@ def test_cli_orthogonal_flags_use_mirror_and_external_runtime_note(
     assert (
         install_cli.main(
             [
+                "check",
                 "--root",
                 str(repo),
-                "check",
-                "--env",
+                "--robot",
                 "demo",
                 "--robot",
                 "robot-demo",
@@ -932,9 +966,9 @@ def test_cli_orthogonal_flags_use_mirror_and_external_runtime_note(
     assert (
         install_cli.main(
             [
+                "check",
                 "--root",
                 str(repo),
-                "check",
                 "--robot",
                 "demo",
                 "--resolve",
@@ -972,10 +1006,10 @@ def test_cli_orthogonal_flags_use_mirror_and_external_runtime_note(
     assert (
         install_cli.main(
             [
+                "install",
                 "--root",
                 str(repo),
-                "install",
-                "--env",
+                "--robot",
                 "demo",
                 "--model",
                 "remote",
@@ -1020,9 +1054,9 @@ def test_cli_orthogonal_flags_use_mirror_and_external_runtime_note(
     assert (
         install_cli.main(
             [
+                "install",
                 "--root",
                 str(repo),
-                "install",
                 "--infra",
                 "custom_idx",
                 "--venv",
@@ -1043,113 +1077,97 @@ def test_cli_orthogonal_flags_use_mirror_and_external_runtime_note(
     )
 
 
-def test_requirements_install_sh_help_and_forwarding(tmp_path: Path) -> None:
-    import json
+def test_force_install_invalid_mirror_env_preserves_existing_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F22 regression: invalid mirror env must fail before renaming existing venv."""
+    from rpent.install.errors import InstallConfigError
 
-    repo_root = Path(__file__).resolve().parents[4]
-    script = repo_root / "requirements" / "install.sh"
-    assert script.is_file()
-    for candidate in (script, repo_root / "rpent-install.sh"):
-        syntax = subprocess.run(
-            ["bash", "-n", str(candidate)],
-            capture_output=True,
-            text=True,
-            check=False,
+    repo = _write_repo(tmp_path / "repo")
+    venv = _fake_venv(tmp_path / ".venv-existing")
+    sentinel = venv / "keep-me.txt"
+    sentinel.write_text("original", encoding="utf-8")
+
+    monkeypatch.setattr(installer, "find_uv", lambda: "uv")
+
+    # 1. Invalid GITHUB_PREFIX (missing scheme)
+    monkeypatch.setenv("GITHUB_PREFIX", "gh-proxy.com")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    with pytest.raises(InstallConfigError, match="GITHUB_PREFIX"):
+        installer.install(
+            ["infra-a"],
+            root=repo,
+            venv=venv,
+            force=True,
+            use_mirror=True,
+            verbose=False,
         )
-        assert syntax.returncode == 0, syntax.stderr
+    assert sentinel.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob(f".{venv.name}.replaced-*"))
 
-    help_proc = subprocess.run(
-        ["bash", str(script), "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert help_proc.returncode == 0
-    assert "--robot, --env" in help_proc.stdout
-    assert "--use-mirror" in help_proc.stdout
-
-    # Stub uv so we exercise real requirements/install.sh -> rpent-install.sh
-    # forwarding and bootstrap env handling offline.
-    stub_bin = tmp_path / "bin"
-    stub_bin.mkdir()
-    capture_file = tmp_path / "capture.json"
-    uv_stub = stub_bin / "uv"
-    uv_stub.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        f"out = {str(capture_file)!r}\n"
-        "with open(out, 'w', encoding='utf-8') as f:\n"
-        "    json.dump({'argv': sys.argv[1:], 'env': {\n"
-        "        k: os.environ.get(k) for k in (\n"
-        "            'GITHUB_PREFIX', 'UV_PYTHON_INSTALL_MIRROR', 'UV_DEFAULT_INDEX'\n"
-        "        )\n"
-        "    }}, f)\n",
-        encoding="utf-8",
-    )
-    uv_stub.chmod(0o755)
-
-    def _run_install_sh(args: list[str], extra_env: dict[str, str] | None = None):
-        env = {
-            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
-            "HOME": os.environ.get("HOME", str(tmp_path)),
-        }
-        if extra_env:
-            env.update(extra_env)
-        proc = subprocess.run(
-            ["bash", str(script), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+    # 2. Invalid GIT_CONFIG_COUNT
+    monkeypatch.delenv("GITHUB_PREFIX", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "not-an-int")
+    with pytest.raises(InstallConfigError, match="GIT_CONFIG_COUNT"):
+        installer.install(
+            ["infra-a"],
+            root=repo,
+            venv=venv,
+            force=True,
+            use_mirror=True,
+            verbose=False,
         )
-        assert proc.returncode == 0, proc.stderr
-        return json.loads(capture_file.read_text(encoding="utf-8"))
+    assert sentinel.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob(f".{venv.name}.replaced-*"))
 
-    # Default install + --use-mirror + whitespace GITHUB_PREFIX fallback + no -P flag.
-    rec = _run_install_sh(
-        ["--robot", "libero", "--use-mirror"],
-        extra_env={"GITHUB_PREFIX": "   "},
-    )
-    argv = rec["argv"]
-    assert "-P" not in argv
-    assert argv[-4:] == ["install", "--robot", "libero", "--use-mirror"]
-    assert rec["env"]["GITHUB_PREFIX"] == "https://gh-proxy.com/"
-    assert rec["env"]["UV_DEFAULT_INDEX"] == "https://mirrors.aliyun.com/pypi/simple"
-    assert rec["env"]["UV_PYTHON_INSTALL_MIRROR"].startswith("https://gh-proxy.com/")
 
-    # Custom GITHUB_PREFIX strips multiple trailing slashes.
-    rec_custom = _run_install_sh(
-        ["embodied", "--env", "libero", "--use-mirror"],
-        extra_env={"GITHUB_PREFIX": "https://mirror.example.org/gh///"},
-    )
-    assert rec_custom["argv"][-4:] == ["install", "--env", "libero", "--use-mirror"]
-    assert rec_custom["env"]["GITHUB_PREFIX"] == "https://mirror.example.org/gh/"
+def test_pure_python_bootstrap_mirrors_and_cwd_strip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rpent.install import bootstrap
 
-    # Leading --root <dir> and --root=<dir> stay ahead of the subcommand.
-    rec_root_install = _run_install_sh(["--root", "/tmp/repo", "--robot", "libero"])
-    assert rec_root_install["argv"][-5:] == [
-        "--root",
-        "/tmp/repo",
-        "install",
-        "--robot",
-        "libero",
-    ]
-    rec_root_list = _run_install_sh(["--root=/tmp/repo", "list"])
-    assert rec_root_list["argv"][-2:] == ["--root=/tmp/repo", "list"]
+    repo = _write_repo(tmp_path / "repo")
 
-    # Explicit --index-url under --use-mirror emits --default-index and skips UV_DEFAULT_INDEX.
-    rec_custom_idx = _run_install_sh(
-        [
-            "--robot",
-            "libero",
-            "--use-mirror",
-            "--index-url",
-            "https://custom.example/simple",
-        ]
-    )
-    assert "--default-index" in rec_custom_idx["argv"]
+    captured: dict[str, object] = {}
+
+    def fake_exec(cmd: list[str], env: dict[str, str]) -> int:
+        captured["cmd"] = cmd
+        captured["env"] = env
+        return 0
+
+    monkeypatch.setattr(bootstrap, "can_run_in_process", lambda: False)
+    monkeypatch.setattr(bootstrap, "_find_uv", lambda: "uv")
+    monkeypatch.setattr(bootstrap, "_exec_process", fake_exec)
+    monkeypatch.setenv("GITHUB_PREFIX", "https://mirror.example.org/gh///")
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.delenv("UV_PYTHON_INSTALL_MIRROR", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+
     assert (
-        rec_custom_idx["argv"][rec_custom_idx["argv"].index("--default-index") + 1]
-        == "https://custom.example/simple"
+        bootstrap.run_install_command(
+            ["install", "--infra", "a", "--use-mirror"],
+            checkout=repo,
+        )
+        == 0
     )
-    assert rec_custom_idx["env"]["UV_DEFAULT_INDEX"] is None
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert isinstance(cmd, list) and isinstance(env, dict)
+    assert "-P" not in cmd
+    assert any("sys.path.pop(0)" in part for part in cmd)
+    assert env["GITHUB_PREFIX"] == "https://mirror.example.org/gh/"
+    assert env["UV_DEFAULT_INDEX"] == "https://mirrors.aliyun.com/pypi/simple"
+    assert env["UV_PYTHON_INSTALL_MIRROR"].startswith("https://mirror.example.org/gh/")
+    assert env["_RPENT_BOOTSTRAP"] == "1"
+
+    # Invalid GITHUB_PREFIX fails cleanly before calling uv.
+    captured.clear()
+    monkeypatch.setenv("GITHUB_PREFIX", "gh-proxy.com")
+    assert (
+        bootstrap.run_install_command(
+            ["install", "--infra", "a", "--use-mirror"],
+            checkout=repo,
+        )
+        == 1
+    )
+    assert captured == {}

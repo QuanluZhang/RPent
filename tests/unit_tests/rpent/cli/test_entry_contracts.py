@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the unified ``rpent`` CLI dispatcher and ``rpent-cli`` launcher."""
+"""Contract tests for ``rpent.cli.checkout``, ``rpent.cli.entry``, and ``rpent-cli``."""
 
 from __future__ import annotations
 
@@ -21,28 +21,47 @@ import os
 import subprocess
 import sys
 import types
-import venv as stdlib_venv
 from pathlib import Path
 
 import pytest
 
-from rpent.cli import entry
+from rpent.cli import checkout, entry
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
-def _load_rpent_cli_module():
-    path = REPO_ROOT / "cli" / "rpent_cli" / "__init__.py"
-    spec = importlib.util.spec_from_file_location("rpent_cli_under_test", path)
+def _load_launcher():
+    launcher_path = REPO_ROOT / "cli" / "rpent_cli" / "__init__.py"
+    spec = importlib.util.spec_from_file_location("rpent_cli_test_mod", launcher_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_entry_help_version_and_validation_errors(capsys) -> None:
+def _make_fake_checkout(path: Path) -> Path:
+    (path / "rpent" / "cli").mkdir(parents=True, exist_ok=True)
+    (path / "components").mkdir(parents=True, exist_ok=True)
+    (path / "pyproject.toml").write_text(
+        '[project]\nname = "rpent"\n', encoding="utf-8"
+    )
+    (path / "rpent" / "cli" / "entry.py").write_text("# stub\n", encoding="utf-8")
+    return path
+
+
+def _make_fake_venv(path: Path) -> Path:
+    (path / "bin").mkdir(parents=True, exist_ok=True)
+    (path / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    py = path / "bin" / "python"
+    py.write_text("#!/bin/sh\n", encoding="utf-8")
+    py.chmod(0o755)
+    return path
+
+
+def test_top_level_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
     assert entry.main([]) == 0
-    help_out = capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "usage: rpent <command> [options]" in out
     for cmd in (
         "install",
         "list",
@@ -53,292 +72,208 @@ def test_entry_help_version_and_validation_errors(capsys) -> None:
         "memory",
         "flywheel",
     ):
-        assert cmd in help_out
-
-    assert entry.main(["--help"]) == 0
-    assert "usage: rpent" in capsys.readouterr().out
+        assert cmd in out
 
     assert entry.main(["--version"]) == 0
     assert capsys.readouterr().out.startswith("rpent ")
 
+
+def test_direct_robot_flag_rejected_with_migration_hint(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert entry.main(["--robot", "libero"]) == 2
+    err = capsys.readouterr().err
+    assert "rpent run --robot" in err
+
     assert entry.main(["unknown-cmd"]) == 2
     assert "unknown command 'unknown-cmd'" in capsys.readouterr().err
 
-    assert entry.main(["--venv"]) == 2
-    assert "--venv requires a directory argument" in capsys.readouterr().err
 
-    assert entry.main(["--root"]) == 2
-    assert "--root requires a directory argument" in capsys.readouterr().err
-
-    assert entry.main(["--root", "/tmp/repo", "run", "--robot", "libero"]) == 2
-    assert "--root applies only to install" in capsys.readouterr().err
-
-    assert entry.main(["run", "--root", "/tmp/repo", "--robot", "libero"]) == 2
-    assert "--root applies only to install" in capsys.readouterr().err
-
-    assert entry.main(["--venv", "/tmp/a", "list"]) == 2
-    assert "--venv is not supported by 'list'" in capsys.readouterr().err
-
-    assert entry.main(["--venv", "/tmp/a", "check", "--all"]) == 2
-    assert "--venv is not supported by 'check'" in capsys.readouterr().err
-
-    assert entry.main(["--venv", "/tmp/a", "--venv", "/tmp/b", "doctor"]) == 2
-    assert "--venv specified more than once" in capsys.readouterr().err
-
-    assert entry.main(["--venv", "/tmp/a", "install", "--venv", "/tmp/b"]) == 2
-    assert "--venv specified more than once" in capsys.readouterr().err
-
-    assert entry.main(["--venv", "/tmp/a", "doctor", "--venv=/tmp/b"]) == 2
-    assert "--venv specified more than once" in capsys.readouterr().err
-
-    assert (
-        entry.main(["--venv", "/tmp/a", "run", "--venv", "/tmp/b", "--robot", "libero"])
-        == 2
-    )
-    assert "--venv specified more than once" in capsys.readouterr().err
-
-
-def test_entry_dispatches_install_subcommands_in_process_and_via_script(
+def test_checkout_resolution_precedence_cwd_beats_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen: list[list[str]] = []
+    """F20 regression: cwd checkout takes precedence over RPENT_REPO_ROOT."""
+    cwd_repo = _make_fake_checkout(tmp_path / "cwd_repo")
+    env_repo = _make_fake_checkout(tmp_path / "env_repo")
+    explicit_repo = _make_fake_checkout(tmp_path / "explicit_repo")
 
-    fake_install = types.ModuleType("rpent.cli.install")
-    fake_install.main = lambda argv=None: (seen.append(list(argv or [])), 0)[1]  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "rpent.cli.install", fake_install)
-    monkeypatch.setattr(entry, "_can_run_install_in_process", lambda: True)
-
-    assert entry.main(["install", "--robot", "libero"], repo_root=tmp_path) == 0
-    assert seen[-1] == ["--root", str(tmp_path), "install", "--robot", "libero"]
-
+    monkeypatch.setenv("RPENT_REPO_ROOT", str(env_repo))
+    assert checkout.resolve_checkout(cwd=cwd_repo) == cwd_repo.resolve()
     assert (
-        entry.main(["--venv", str(tmp_path / ".venv-a"), "doctor"], repo_root=tmp_path)
-        == 0
+        checkout.resolve_checkout(explicit_repo, cwd=cwd_repo)
+        == explicit_repo.resolve()
     )
-    assert seen[-1] == [
-        "--root",
-        str(tmp_path),
-        "doctor",
-        "--venv",
-        str(tmp_path / ".venv-a"),
-    ]
 
-    # When packaging is absent (e.g. bare rpent-cli launcher), falls back to rpent-install.sh.
-    monkeypatch.setattr(entry, "_can_run_install_in_process", lambda: False)
-    checkout = tmp_path / "checkout"
-    checkout.mkdir()
-    (checkout / "pyproject.toml").write_text(
-        "[project]\nname='rpent'\n", encoding="utf-8"
-    )
-    (checkout / "rpent-install.sh").write_text(
-        "#!/usr/bin/env bash\n", encoding="utf-8"
-    )
-    recorded_cmds: list[list[str]] = []
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    assert checkout.resolve_checkout(cwd=outside) == env_repo.resolve()
 
-    def fake_exec(cmd, *, env=None):
-        recorded_cmds.append(list(cmd))
+    bad = tmp_path / "not_a_repo"
+    bad.mkdir()
+    with pytest.raises(checkout.CheckoutNotFoundError):
+        checkout.resolve_checkout(bad)
+    monkeypatch.setenv("RPENT_REPO_ROOT", str(bad))
+    with pytest.raises(checkout.CheckoutNotFoundError):
+        checkout.resolve_checkout(cwd=outside)
+
+
+def test_extract_flag_value_respects_double_dash_and_errors() -> None:
+    val, rest = checkout.extract_flag_value(
+        ["--robot", "libero", "--venv", "/v"], "--venv"
+    )
+    assert val == "/v"
+    assert rest == ["--robot", "libero"]
+
+    val2, rest2 = checkout.extract_flag_value(
+        ["--venv=/v", "--robot", "libero"], "--venv"
+    )
+    assert val2 == "/v"
+    assert rest2 == ["--robot", "libero"]
+
+    val3, rest3 = checkout.extract_flag_value(["--", "--venv", "/v"], "--venv")
+    assert val3 is None
+    assert rest3 == ["--", "--venv", "/v"]
+
+    with pytest.raises(ValueError, match="more than once"):
+        checkout.extract_flag_value(["--venv", "/a", "--venv=/b"], "--venv")
+
+    with pytest.raises(ValueError, match="requires a directory"):
+        checkout.extract_flag_value(["--venv"], "--venv")
+
+
+def test_reexec_strips_cwd_and_syncs_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F19 & P2-2 regression: bootstrap strips CWD '' and unconditionally sets RPENT_REPO_ROOT."""
+    repo = _make_fake_checkout(tmp_path / "repo")
+    venv = _make_fake_venv(tmp_path / ".venv-target")
+    captured: dict[str, object] = {}
+
+    def fake_exec(cmd: list[str], env: dict[str, str]) -> int:
+        captured["cmd"] = cmd
+        captured["env"] = env
         return 0
 
     monkeypatch.setattr(entry, "_exec_process", fake_exec)
-    assert entry.main(["list"], repo_root=checkout) == 0
-    assert recorded_cmds[-1] == [
-        "bash",
-        str(checkout / "rpent-install.sh"),
-        "--root",
-        str(checkout),
-        "list",
-    ]
+    monkeypatch.setenv("RPENT_REPO_ROOT", str(tmp_path / "stale_root"))
+    monkeypatch.delenv("_RPENT_REEXEC", raising=False)
+
+    assert (
+        entry.main(["run", "--venv", str(venv), "--robot", "libero"], repo_root=repo)
+        == 0
+    )
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert isinstance(cmd, list) and isinstance(env, dict)
+    assert cmd[0] == str(venv / "bin" / "python")
+    assert "sys.path[:1] == [''] and sys.path.pop(0)" in cmd[2]
+    assert cmd[3:] == ["run", "--robot", "libero"]
+    assert env["RPENT_REPO_ROOT"] == str(repo.resolve())
+    assert env["_RPENT_REEXEC"] == "1"
 
 
-@pytest.mark.parametrize(
-    ("cli_args", "module_name", "expected_argv"),
-    [
-        (
-            ["run", "--robot", "libero"],
-            "rpent.cli.main",
-            ["rpent", "--robot", "libero"],
-        ),
-        (["--robot", "libero"], "rpent.cli.main", ["rpent", "--robot", "libero"]),
-        (
-            ["check-llm", "--planner", "api"],
-            "rpent.cli.check_llm",
-            ["rpent check-llm", "--planner", "api"],
-        ),
-        (["memory", "validate"], "rpent.cli.memory", ["rpent memory", "validate"]),
-        (["flywheel", "--help"], "rpent.cli.flywheel", ["rpent flywheel", "--help"]),
-    ],
-)
-def test_entry_dispatches_runtime_subcommands_and_direct_flags(
-    cli_args: list[str],
-    module_name: str,
-    expected_argv: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[list[str]] = []
-    fake_mod = types.ModuleType(module_name)
-    fake_mod.main = lambda: (captured.append(list(sys.argv)), 0)[1]  # type: ignore[attr-defined]
-    monkeypatch.setattr(entry, "_target_runtime_venv", lambda _v: None)
-    monkeypatch.setattr(
-        entry.importlib,
-        "import_module",
-        lambda name: fake_mod if name == module_name else None,
+def test_reexec_behavioral_cwd_shadow_package_isolation(tmp_path: Path) -> None:
+    """F19 behavioral test: decoy CWD rpent/ package cannot shadow target venv."""
+    shadow_cwd = tmp_path / "shadow_cwd"
+    shadow_pkg = shadow_cwd / "rpent"
+    shadow_pkg.mkdir(parents=True)
+    (shadow_pkg / "__init__.py").write_text(
+        'raise RuntimeError("CWD shadow package was imported!")\n',
+        encoding="utf-8",
+    )
+    venv_dir = tmp_path / "fake_venv"
+    site_pkg = venv_dir / "rpent" / "cli"
+    site_pkg.mkdir(parents=True)
+    (venv_dir / "rpent" / "__init__.py").write_text("", encoding="utf-8")
+    (site_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (site_pkg / "entry.py").write_text(
+        "def main():\n    import rpent\n    print(rpent.__file__)\n    return 0\n",
+        encoding="utf-8",
     )
 
-    assert entry.main(cli_args) == 0
-    assert captured == [expected_argv]
-
-
-def test_entry_reexecs_runtime_commands_in_explicit_venv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
-) -> None:
-    missing = tmp_path / "no-such-venv"
-    assert entry.main(["--venv", str(missing), "--robot", "libero"]) == 2
-    assert "virtualenv not found" in capsys.readouterr().err
-
-    venv = tmp_path / ".venv-libero"
-    (venv / "bin").mkdir(parents=True)
-    py = venv / "bin" / "python"
-    py.write_text("#!/bin/sh\n", encoding="utf-8")
-
-    calls: list[tuple[list[str], dict[str, str]]] = []
-
-    class _ExecCalled(BaseException):
-        pass
-
-    def fake_execvpe(file, args, env):
-        calls.append((list(args), dict(env)))
-        raise _ExecCalled
-
-    monkeypatch.setattr(entry.os, "name", "posix")
-    monkeypatch.setattr(entry.os, "execvpe", fake_execvpe)
-    monkeypatch.delenv(entry._REEXEC_ENV, raising=False)
-
-    with pytest.raises(_ExecCalled):
-        entry.main(
-            ["run", "--venv", str(venv), "--robot", "libero"], repo_root=tmp_path
-        )
-    cmd = calls[-1][0]
-    assert cmd[:2] == [str(py.resolve()), "-c"]
-    assert f"sys.path.append({str(tmp_path.resolve())!r})" in cmd[2]
-    assert cmd[3:] == ["run", "--robot", "libero"]
-    assert calls[-1][1]["VIRTUAL_ENV"] == str(venv.resolve())
-    assert calls[-1][1][entry._REEXEC_ENV] == str(venv.resolve())
-    path_entries = calls[-1][1]["PATH"].split(os.pathsep)
-    assert path_entries[0] == str(py.resolve().parent)
-
-    # Without a known checkout root, re-exec falls back to `-m rpent.cli.entry`.
-    monkeypatch.setattr(entry, "_find_checkout_root", lambda _r: None)
-    with pytest.raises(_ExecCalled):
-        entry.main(["run", "--venv", str(venv), "--robot", "libero"])
-    assert calls[-1][0] == [
-        str(py.resolve()),
-        "-m",
-        "rpent.cli.entry",
-        "run",
-        "--robot",
-        "libero",
-    ]
-
-    # Non-POSIX fallback waits through KeyboardInterrupt so child teardown completes.
-    class _FakeProc:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def wait(self) -> int:
-            self.calls += 1
-            if self.calls == 1:
-                raise KeyboardInterrupt
-            return 130
-
-    monkeypatch.setattr(entry.os, "name", "nt")
-    monkeypatch.setattr(entry.subprocess, "Popen", lambda cmd, env=None: _FakeProc())
-    assert entry._exec_process(["python", "-V"]) == 130
-
-
-def test_entry_reexec_into_bare_venv_outside_checkout_reports_friendly_error(
-    tmp_path: Path,
-) -> None:
-    bare_venv = tmp_path / "bare-venv"
-    stdlib_venv.create(bare_venv, with_pip=False, symlinks=True)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": os.environ.get("HOME", str(tmp_path)),
-        "RPENT_REPO_ROOT": str(REPO_ROOT),
-    }
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(venv_dir)
+    bootstrap = (
+        "import sys; "
+        "sys.path[:1] == [''] and sys.path.pop(0); "
+        "from rpent.cli.entry import main; "
+        "raise SystemExit(main())"
+    )
     proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                f"sys.path.insert(0, {str(REPO_ROOT / 'cli')!r}); "
-                "from rpent_cli import main; "
-                "raise SystemExit(main(sys.argv[1:]))"
-            ),
-            "--venv",
-            str(bare_venv),
-            "run",
-            "--robot",
-            "libero",
-        ],
-        cwd=outside,
+        [sys.executable, "-c", bootstrap],
+        cwd=shadow_cwd,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 1
-    assert "No module named 'rpent'" not in proc.stderr
-    assert "cannot run `rpent run` in this Python environment" in proc.stderr
+    assert proc.returncode == 0, proc.stderr
+    assert str(venv_dir / "rpent" / "__init__.py") in proc.stdout
 
 
-def test_rpent_cli_launcher_checkout_discovery_and_zero_deps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+def test_runtime_missing_module_message_distinguishes_venv_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rpent_cli = _load_rpent_cli_module()
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.setattr(entry, "_target_runtime_venv", lambda _v: None)
 
-    # Outside any checkout: --version reports launcher, --help succeeds, subcommands exit 2,
-    # and explicit --root <checkout> locates the checkout.
+    def missing_import(_name: str):
+        raise ModuleNotFoundError("No module named 'pydantic_ai'", name="pydantic_ai")
+
+    monkeypatch.setattr(entry.importlib, "import_module", missing_import)
+
+    monkeypatch.setattr(entry, "_is_in_venv", lambda: True)
+    assert entry.main(["run", "--robot", "libero"]) == 1
+    assert "current virtual environment" in capsys.readouterr().err
+
+    monkeypatch.setattr(entry, "_is_in_venv", lambda: False)
+    assert entry.main(["run", "--robot", "libero"]) == 1
+    assert "outside an RPent virtual environment" in capsys.readouterr().err
+
+
+def test_launcher_outside_checkout_help_version_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launcher = _load_launcher()
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.chdir(outside)
     monkeypatch.delenv("RPENT_REPO_ROOT", raising=False)
-    monkeypatch.delenv("RPENT_DEFAULT_ROOT", raising=False)
-    assert rpent_cli.main(["--version"]) == 0
-    assert capsys.readouterr().out.startswith("rpent-cli ")
-    assert rpent_cli.main(["--help"]) == 0
-    assert "RPent CLI launcher" in capsys.readouterr().out
-    assert rpent_cli.main(["install"]) == 2
-    assert "Could not locate an RPent repository checkout" in capsys.readouterr().err
-    assert rpent_cli.main(["--root", str(REPO_ROOT), "--help"]) == 0
-    assert "Environment commands:" in capsys.readouterr().out
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
 
-    # Inside the real checkout via RPENT_REPO_ROOT: delegates to rpent.cli.entry.
-    monkeypatch.setenv("RPENT_REPO_ROOT", str(REPO_ROOT))
-    assert rpent_cli.CheckoutLauncher.find_checkout_root() == REPO_ROOT.resolve()
-    assert rpent_cli.main(["--version"]) == 0
-    assert capsys.readouterr().out.startswith("rpent ")
-    assert rpent_cli.main(["--help"]) == 0
-    assert "Environment commands:" in capsys.readouterr().out
+    assert launcher.main(["--version"]) == 0
+    assert "no active RPent checkout or virtualenv" in capsys.readouterr().out
 
-    # Importing rpent.cli.entry and cli/rpent_cli requires only Python stdlib.
-    code = "\n".join(
-        [
-            "import sys",
-            f"sys.path.insert(0, {str(REPO_ROOT / 'cli')!r})",
-            f"sys.path.insert(0, {str(REPO_ROOT)!r})",
-            "import rpent_cli, rpent.cli.entry",
-            "for mod in ('numpy', 'pydantic', 'pydantic_ai', 'yaml'):",
-            "    assert mod not in sys.modules, f'unexpected eager import: {mod}'",
-        ]
-    )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert launcher.main(["--help"]) == 0
+    assert "Run inside an RPent checkout" in capsys.readouterr().out
+
+    assert launcher.main(["list"]) == 2
+    assert "could not locate an RPent checkout or virtualenv" in capsys.readouterr().err
+
+
+def test_launcher_delegates_to_checkout_with_root_after_subcommand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = _load_launcher()
+    repo = _make_fake_checkout(tmp_path / "target_repo")
+    (repo / "rpent" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "rpent" / "cli" / "__init__.py").write_text("", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    monkeypatch.delenv("RPENT_REPO_ROOT", raising=False)
+
+    recorded: dict[str, object] = {}
+
+    def fake_entry_main(argv, *, repo_root=None):
+        recorded["argv"] = argv
+        recorded["repo_root"] = repo_root
+        return 0
+
+    fake_pkg = types.ModuleType("rpent.cli.entry")
+    fake_pkg.main = fake_entry_main  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rpent.cli.entry", fake_pkg)
+
+    assert launcher.main(["list", "--root", str(repo)]) == 0
+    assert recorded["argv"] == ["list", "--root", str(repo)]
+    assert recorded["repo_root"] == repo.resolve()
