@@ -1,0 +1,155 @@
+MicroDuck
+=========
+
+通过分布式架构用 RPent 驱动 **MicroDuck** 双足机器人：底层动作模型、原始相机采集与流式音频端运行在 **Radxa Cubie A7Z** 上；RPent 主控、图像处理与流式文字转语音（TTS）运行在 **macOS** 笔记本或服务器上，由 Claude Opus、GPT 等大模型规划器端到端驱动任务。
+
+概览
+----
+
+安装前先确认 MicroDuck 支持的动作控制、规划器、任务类型与硬件布局。
+
+.. grid:: 2 4 4 4
+   :gutter: 2
+
+   .. grid-item-card:: 动作模型
+
+      运行在 Radxa A7Z 上的 50 Hz 步行控制策略，通过有界速度、头部姿态与表情动作接口驱动。
+
+   .. grid-item-card:: 规划器
+
+      ``api``、``claude_code``、``codex``、``gemini_cli``、``opencode``
+
+   .. grid-item-card:: 任务
+
+      开放式自然语言导航、视觉巡检、动作表达与语音交互任务。
+
+   .. grid-item-card:: 硬件
+
+      Radxa Cubie A7Z（相机、麦克风、扬声器、舵机）+ macOS（Apple Silicon）或 Linux 上位机（Wi-Fi 6 互联）。
+
+任务
+~~~~
+
+通过 ``--task``\ （或在 Dashboard 中用 ``/rpent-task``）传入自然语言任务指令。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 类别
+     - 示例指令
+   * - 视觉问候
+     - 环顾四周，向看到的人打招呼，并简要描述前方桌面上的物体。
+   * - 引导移动
+     - 缓慢朝红色目标前进，在安全距离停下并点头示意。
+   * - 语音交互
+     - 询问附近的人需要什么帮助，聆听回答并做出相应动作回应。
+
+观测与动作
+~~~~~~~~~~
+
+下表区分规划器观测、动作与语音工具以及任务完成判定方式。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 项目
+     - 说明
+   * - 观测
+     - ``view_env_state`` 与 ``observe`` 返回头部 RGB 相机画面、机身姿态、头部角度与遥测状态。``inspect_region`` 与 ``analyze_image_regions`` 在 RPent 上位机完成局部裁剪放大与区域色彩/亮度分析，不占用 A7Z 算力。
+   * - 动作
+     - ``walk`` 发送有界速度指令并在时长结束后自动归零停步，``set_head`` 调整头部朝向，``perform_gesture`` 执行预设表情动作，``stop_motion`` 立即急停。配置 TTS 后，``speak``、``stop_speaking`` 与 ``listen`` 在不阻塞移动、不额外抓拍的前提下向 A7Z 扬声器流式播报并从麦克风拾音。
+   * - 奖励与成功判定
+     - 真机任务没有仿真环境真值信号，需由操作员现场确认是否完成。规划器调用 ``finish`` 只代表结束当前规划，不代表物理任务成功。
+   * - 任务指令
+     - 通过 ``--task "<指令>"`` 指定，或在 ``--dashboard`` / ``--tui`` 中实时输入。
+
+安装
+----
+
+1. **RPent 上位机（macOS Apple Silicon 或 Linux 服务器）**：安装 MicroDuck 机器人环境及其流式语音工具组件：
+
+.. code-block:: bash
+
+   git clone https://github.com/RLinf/RPent rpent && cd rpent
+   uv tool install ./cli
+   rpent install --robot microduck --venv .venv-microduck
+   source .venv-microduck/bin/activate
+
+2. **macOS 流式 TTS 服务（基于 MLX 运行 Qwen3-TTS / CosyVoice 2）**：在独立虚拟环境中启动 ``mlx-audio``，避免语音依赖与 RPent 冲突：
+
+.. code-block:: bash
+
+   uv venv .venv-tts --python 3.12 && source .venv-tts/bin/activate
+   uv pip install "mlx-audio[server]"
+   python -m mlx_audio.server --host 0.0.0.0 --port 8000
+
+3. **Radxa Cubie A7Z 板端（ARM64 Linux）**：安装 ``alsa-utils``\ （提供 ``aplay`` 与 ``arecord``），克隆仓库并安装核心运行时、Pillow 与相机依赖：
+
+.. code-block:: bash
+
+   sudo apt-get update && sudo apt-get install -y alsa-utils
+   git clone https://github.com/RLinf/RPent rpent && cd rpent
+   uv pip install --no-deps -e .
+   uv pip install numpy msgpack pillow opencv-python-headless
+
+安全须知
+--------
+
+.. warning::
+
+   启用运动控制时，请将 MicroDuck 放置在空旷地面或有人看护的台面中央并远离桌沿。首次联调先测试 ``set_head``、``perform_gesture`` 与短时长 ``walk``，并确保随时可切断电机电源。
+
+运行一个任务
+------------
+
+1. **在 Radxa Cubie A7Z 上启动边缘服务**：在 ``8080`` 端口提供机器人 RPC，在 ``8081`` 端口提供流式扬声器播放与半双工麦克风服务，并通过 UDP 将速度指令转发给板端 50 Hz 步行策略守护进程：
+
+.. code-block:: bash
+
+   python -m robots.microduck.env_server \
+     --host 0.0.0.0 --port 8080 --audio-port 8081 \
+     --motion-backend udp_json --policy-udp-port 9001 \
+     --camera-backend opencv --camera-device 0 \
+     --audio-backend alsa
+
+2. **在 macOS（或服务器）上启动 RPent**：将 ``--env-endpoint`` 指向 A7Z，将 ``--tts-endpoint`` 指向本机 ``mlx_audio.server``；RPent 会自动发现 A7Z 声明的 ``audio_port`` 并实时推流播报：
+
+.. code-block:: bash
+
+   export ANTHROPIC_API_KEY="YOUR_API_KEY"
+   rpent run --robot microduck \
+     --env-endpoint http://<A7Z_IP>:8080 \
+     --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
+     --tts-model mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit \
+     --tts-voice Vivian \
+     --planner api --model anthropic:claude-opus-4-8 \
+     --task "环顾四周，向看到的人打招呼，并描述桌面上有什么。"
+
+常用参数：
+
+- ``--planner`` / ``--model``：切换 Claude Opus（``anthropic:claude-opus-4-8``）、GPT（``openai:gpt-5.5``）、``claude_code`` 或 ``codex``\ （见 :doc:`../guides/configure_planner`）。
+- ``--audio-endpoint``：手动覆盖自动发现的 A7Z 音频服务地址；传入 ``--local-audio`` 可改为在上位机扬声器播放。
+- ``--stt-endpoint``：可选 OpenAI 兼容的 ``/v1/audio/transcriptions`` 地址，用于将 ``listen`` 录制的音频转写为文本。
+- ``--tui`` / ``--dashboard``：进入终端交互或打开实时 Web 监控面板（见 :doc:`../guides/dashboard`）。
+
+macOS 无硬件联调
+~~~~~~~~~~~~~~~~
+
+在未连接 A7Z 硬件时，加上 ``--mock`` 与 ``--local-audio`` 即可在 macOS 上完整验证 RPent、上位机图像处理与本地流式 TTS 链路：
+
+.. code-block:: bash
+
+   rpent run --robot microduck --mock --local-audio \
+     --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
+     --planner api --model anthropic:claude-opus-4-8 \
+     --task "观察红色目标，向前走一小步并打招呼。"
+
+查看结果
+--------
+
+每次运行的结果保存在 ``--output-dir`` 下：
+
+- ``result.json``：记录任务指令、规划器配置、停止原因与规划器 ``finish`` 报告。
+- ``environment.json``：记录 A7Z 边缘服务的后端类型、图像分辨率、安全限速与音频端口。
+- ``states.json`` 与相机图像：记录每次动作前后的头部视角快照。
+- ``audio/utterance_*.wav`` 与 ``audio/listen_*.wav``：归档保存的 TTS 语音输出与麦克风录音。

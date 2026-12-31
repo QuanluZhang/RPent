@@ -1,0 +1,209 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline loopback HTTP tests for streaming TTS/STT and A7Z audio streaming."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from components.tools.voice import (
+    RemoteAudioSink,
+    StreamingTTSClient,
+    STTClient,
+    TTSConfig,
+    VoiceToolProvider,
+)
+from robots.microduck.a7z_audio import A7ZAudioServer, MockAudioBackend
+
+
+def _start_fake_speech_server(
+    chunks: list[bytes],
+    *,
+    transcript: str = "hello microduck",
+) -> tuple[ThreadingHTTPServer, str, list[dict[str, Any]]]:
+    recorded_requests: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if self.path == "/v1/audio/speech":
+                recorded_requests.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "json": json.loads(body.decode("utf-8")),
+                    }
+                )
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                    self.wfile.write(chunk)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if self.path == "/v1/audio/transcriptions":
+                recorded_requests.append({"path": self.path, "size": len(body)})
+                raw = json.dumps({"text": transcript}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host, port = httpd.server_address[:2]
+    return httpd, f"http://{host}:{port}", recorded_requests
+
+
+def test_streaming_tts_to_a7z_remote_sink_and_listen_roundtrip(
+    tmp_path: Path, monkeypatch
+) -> None:
+    audio_chunks = [b"RIFF\x24\x00\x00\x00WAVE", b"chunk-1-pcm", b"chunk-2-pcm"]
+    fake_tts, tts_base, requests = _start_fake_speech_server(
+        audio_chunks, transcript="wave hello"
+    )
+    mock_backend = MockAudioBackend(canned_wav=b"RIFF-fake-mic-wav")
+    a7z_audio = A7ZAudioServer(
+        host="127.0.0.1",
+        port=0,
+        backend=mock_backend,
+        echo_guard_s=0.01,
+    )
+    a7z_audio.start_background()
+    monkeypatch.setenv("TEST_TTS_KEY", "secret-token")
+
+    tts = StreamingTTSClient(
+        TTSConfig(
+            endpoint=f"{tts_base}/v1/audio/speech",
+            model="mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit",
+            voice="Vivian",
+            instruct="cheerful duck",
+            api_key_env="TEST_TTS_KEY",
+            chunk_size=16,
+        )
+    )
+    sink = RemoteAudioSink(a7z_audio.url)
+    stt = STTClient(f"{tts_base}/v1/audio/transcriptions")
+    provider = VoiceToolProvider(
+        tts_client=tts,
+        audio_sink=sink,
+        stt_client=stt,
+        output_dir=tmp_path,
+    )
+
+    try:
+        health = sink.healthz()
+        assert health["ok"] is True
+        assert health["backend"] == "mock"
+
+        # Tool specs stay unlocked relative to robot motion and skip camera capture.
+        tools = {item.name: item for item in provider.tools()}
+        assert set(tools) == {"speak", "stop_speaking", "listen"}
+        for item in tools.values():
+            assert item.spec.lock_group is None
+            assert item.spec.resolved_observation_mode == "none"
+
+        speak_res = provider.speak("Hello from MicroDuck!", interrupt=True)
+        expected_bytes = b"".join(audio_chunks)
+        assert speak_res.data["spoken"] is True
+        assert speak_res.data["bytes_sent"] == len(expected_bytes)
+        assert speak_res.data["chunks_sent"] >= 1
+        assert mock_backend.played_utterances == [expected_bytes]
+        assert mock_backend.stop_count >= 1
+        archived = Path(speak_res.data["audio_path"])
+        assert archived.read_bytes() == expected_bytes
+
+        # Auth header and model fields propagated to the OpenAI-compatible TTS server.
+        assert requests[0]["auth"] == "Bearer secret-token"
+        assert requests[0]["json"]["voice"] == "Vivian"
+        assert requests[0]["json"]["instruct"] == "cheerful duck"
+
+        stop_res = provider.stop_speaking()
+        assert "stopped" in stop_res.data
+
+        listen_res = provider.listen(duration_s=1.0)
+        assert listen_res.data["recorded"] is True
+        assert listen_res.data["transcript"] == "wave hello"
+        assert Path(listen_res.data["audio_path"]).read_bytes() == b"RIFF-fake-mic-wav"
+    finally:
+        tts.close()
+        stt.close()
+        sink.close()
+        a7z_audio.close()
+        fake_tts.shutdown()
+        fake_tts.server_close()
+
+
+def test_a7z_audio_half_duplex_echo_gate_waits_for_speaker() -> None:
+    events: list[tuple[str, float]] = []
+
+    class _SlowBackend(MockAudioBackend):
+        def play_stream(self, chunks, *, audio_format, stop_event):
+            events.append(("play_start", time.monotonic()))
+            total = super().play_stream(
+                chunks, audio_format=audio_format, stop_event=stop_event
+            )
+            time.sleep(0.12)
+            events.append(("play_end", time.monotonic()))
+            return total
+
+        def record_wav(self, duration_s: float, sample_rate: int = 16000) -> bytes:
+            events.append(("record_start", time.monotonic()))
+            return super().record_wav(duration_s, sample_rate=sample_rate)
+
+    server = A7ZAudioServer(
+        host="127.0.0.1", port=0, backend=_SlowBackend(), echo_guard_s=0.05
+    )
+    server.start_background()
+    sink = RemoteAudioSink(server.url)
+    try:
+        play_thread = threading.Thread(
+            target=lambda: sink.play_stream([b"abc"]), daemon=True
+        )
+        play_thread.start()
+        time.sleep(0.03)
+        sink.listen(duration_s=0.5)
+        play_thread.join(timeout=3.0)
+
+        times = dict(events)
+        assert times["record_start"] >= times["play_end"] + 0.04
+    finally:
+        sink.close()
+        server.close()

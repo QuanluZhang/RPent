@@ -1,0 +1,8 @@
+schema = 2
+name = "tool-voice"
+probe = "components.tools.voice"
+python = ">=3.10,<3.13"
+
+dependencies = [
+  "httpx>=0.27",
+]

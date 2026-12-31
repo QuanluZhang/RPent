@@ -1,0 +1,197 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Planner-facing streaming voice tool provider (``speak``, ``stop_speaking``, ``listen``)."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Annotated, Any
+
+from pydantic import Field
+
+from components.tools.voice.audio_sink import AudioSink
+from components.tools.voice.tts import StreamingTTSClient, STTClient
+from rpent.tools import BaseToolProvider, Tool, ToolResult, tool
+
+
+class VoiceToolProvider(BaseToolProvider):
+    """Expose non-blocking streaming TTS and optional microphone listening tools.
+
+    Voice tools use ``lock_group=None`` and ``observation_mode="none"`` so the
+    robot can keep moving without waiting on speech playback or triggering
+    extra camera captures. Speech calls serialize through an internal audio
+    lock while ``stop_speaking`` bypasses it for immediate interruption.
+    """
+
+    def __init__(
+        self,
+        *,
+        tts_client: StreamingTTSClient,
+        audio_sink: AudioSink,
+        stt_client: STTClient | None = None,
+        output_dir: Path | str | None = None,
+        include_listen: bool | None = None,
+    ) -> None:
+        super().__init__("tools.voice")
+        self._tts = tts_client
+        self._sink = audio_sink
+        self._stt = stt_client
+        self._audio_dir = Path(output_dir) / "audio" if output_dir is not None else None
+        self._include_listen = (
+            audio_sink.supports_listen if include_listen is None else include_listen
+        )
+        self._speech_lock = threading.Lock()
+        self._utterance_seq = 0
+        self._recording_seq = 0
+
+    def tools(self) -> tuple[Tool, ...]:
+        """Return voice tools, omitting ``listen`` when the sink lacks a mic."""
+        all_tools = super().tools()
+        if self._include_listen:
+            return all_tools
+        return tuple(item for item in all_tools if item.name != "listen")
+
+    def _archive_stream(
+        self,
+        chunks: Iterator[bytes],
+        target_path: Path | None,
+    ) -> Iterator[bytes]:
+        if target_path is None:
+            yield from chunks
+            return
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with target_path.open("wb") as handle:
+            for chunk in chunks:
+                handle.write(chunk)
+                yield chunk
+
+    @tool(
+        readonly=False,
+        lock_group=None,
+        exclusive=False,
+        observation_mode="none",
+        uncertain_on_error=False,
+    )
+    def speak(
+        self,
+        text: Annotated[str, Field(min_length=1, max_length=1000)],
+        interrupt: bool = False,
+        voice: str | None = None,
+        speed: Annotated[float | None, Field(ge=0.5, le=2.0)] = None,
+        instruct: str | None = None,
+    ) -> ToolResult:
+        """Synthesize text via streaming TTS and play it on the robot speaker.
+
+        Runs without locking robot motion or capturing camera observations.
+
+        Args:
+            text: Short natural utterance to speak aloud.
+            interrupt: Stop any currently playing utterance before speaking.
+            voice: Optional speaker voice override.
+            speed: Optional speaking speed multiplier in [0.5, 2.0].
+            instruct: Optional style instruction for models that support it.
+        """
+        if interrupt:
+            self._sink.stop()
+
+        with self._speech_lock:
+            self._utterance_seq += 1
+            fmt = self._tts.config.response_format
+            audio_path = (
+                self._audio_dir / f"utterance_{self._utterance_seq:04d}.{fmt}"
+                if self._audio_dir is not None
+                else None
+            )
+            raw_chunks = self._tts.stream_speech(
+                text,
+                voice=voice,
+                speed=speed,
+                instruct=instruct,
+                response_format=fmt,
+            )
+            playback = self._sink.play_stream(
+                self._archive_stream(raw_chunks, audio_path),
+                audio_format=fmt,
+                interrupt=interrupt,
+            )
+
+        payload: dict[str, Any] = {
+            "spoken": True,
+            "text": text,
+            "bytes_sent": playback.bytes_sent,
+            "chunks_sent": playback.chunks_sent,
+            "elapsed_s": playback.elapsed_s,
+            "backend": playback.backend,
+            "interrupted_previous": interrupt,
+        }
+        if audio_path is not None:
+            payload["audio_path"] = str(audio_path)
+        return ToolResult(data=payload)
+
+    @tool(
+        readonly=False,
+        lock_group=None,
+        exclusive=False,
+        observation_mode="none",
+        uncertain_on_error=False,
+    )
+    def stop_speaking(self) -> ToolResult:
+        """Immediately stop ongoing speech playback on the robot speaker."""
+        stopped = self._sink.stop()
+        return ToolResult(data={"stopped": stopped})
+
+    @tool(
+        readonly=False,
+        lock_group=None,
+        exclusive=False,
+        observation_mode="none",
+        uncertain_on_error=False,
+    )
+    def listen(
+        self,
+        duration_s: Annotated[float, Field(gt=0.2, le=15.0)] = 4.0,
+    ) -> ToolResult:
+        """Record audio from the robot microphone and transcribe it if STT is configured.
+
+        Args:
+            duration_s: Recording window in seconds (0.2 to 15.0).
+        """
+        recording = self._sink.listen(duration_s=duration_s)
+        audio_path: Path | None = None
+        if self._audio_dir is not None:
+            self._recording_seq += 1
+            self._audio_dir.mkdir(parents=True, exist_ok=True)
+            audio_path = self._audio_dir / f"listen_{self._recording_seq:04d}.wav"
+            audio_path.write_bytes(recording.wav_bytes)
+
+        payload: dict[str, Any] = {
+            "recorded": True,
+            "duration_s": recording.duration_s,
+            "sample_rate": recording.sample_rate,
+            "bytes_recorded": len(recording.wav_bytes),
+            "backend": recording.backend,
+        }
+        if audio_path is not None:
+            payload["audio_path"] = str(audio_path)
+        if self._stt is not None:
+            payload["transcript"] = self._stt.transcribe(recording.wav_bytes)
+        else:
+            payload["transcript"] = None
+            payload["note"] = (
+                "No STT endpoint configured; raw audio saved for inspection."
+            )
+        return ToolResult(data=payload)

@@ -1,0 +1,10 @@
+schema = 2
+name = "robot-microduck"
+probe = "robots.microduck"
+planner = true
+python = ">=3.10,<3.13"
+requires = ["tool-voice"]
+
+dependencies = [
+  "pillow>=10",
+]
