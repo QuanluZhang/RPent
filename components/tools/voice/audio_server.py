@@ -551,10 +551,13 @@ class HttpAudioServer:
     def stop_playback(self, *, include_recording: bool = False) -> bool:
         """Interrupt active playback (and optionally active recording) immediately."""
         with self._state_lock:
+            listen_active = self._active_listen_stop is not None
             self._stop_active_playback_unlocked()
             if include_recording and self._active_listen_stop is not None:
                 self._active_listen_stop.set()
-        stopped = bool(self.backend.stop_playback())
+        stopped = False
+        if include_recording or not listen_active:
+            stopped = bool(self.backend.stop_playback())
         if include_recording:
             stop_rec = getattr(self.backend, "stop_recording", None)
             if callable(stop_rec):
@@ -622,7 +625,12 @@ class HttpAudioServer:
                 parsed = urlparse(self.path)
                 params = parse_qs(parsed.query)
                 if parsed.path == "/audio/stop":
-                    stopped = server.stop_playback(include_recording=True)
+                    include_recording = params.get("include_recording", ["0"])[0] in (
+                        "1",
+                        "true",
+                        "yes",
+                    )
+                    stopped = server.stop_playback(include_recording=include_recording)
                     self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
                     return
 
@@ -634,51 +642,59 @@ class HttpAudioServer:
                         "yes",
                     )
                     with server._state_lock:
+                        listen_active = server._active_listen_stop is not None
                         if interrupt:
                             my_epoch = server._stop_active_playback_unlocked()
                         else:
                             my_epoch = server._play_epoch
-                    if interrupt:
+                    if interrupt and not listen_active:
                         server.backend.stop_playback()
 
+                    superseded = False
+                    total = 0
+                    interrupted_self = False
                     try:
                         with server._io_lock:
                             with server._state_lock:
                                 if server._play_epoch != my_epoch:
-                                    # Superseded by a newer interrupt or /audio/stop while queued.
-                                    for _ in _iter_request_body(self):
-                                        pass
-                                    self._send_json(
-                                        HTTPStatus.OK,
-                                        {
-                                            "ok": True,
-                                            "bytes_played": 0,
-                                            "interrupted": True,
-                                            "backend": server.backend.name,
-                                        },
+                                    superseded = True
+                                else:
+                                    my_stop = threading.Event()
+                                    server._active_play_stop = my_stop
+                                    server._speaking.set()
+                            if not superseded:
+                                try:
+                                    total = server.backend.play_stream(
+                                        _iter_request_body(self),
+                                        audio_format=audio_format,
+                                        stop_event=my_stop,
                                     )
-                                    return
-                                my_stop = threading.Event()
-                                server._active_play_stop = my_stop
-                                server._speaking.set()
-                            try:
-                                total = server.backend.play_stream(
-                                    _iter_request_body(self),
-                                    audio_format=audio_format,
-                                    stop_event=my_stop,
-                                )
-                            finally:
-                                with server._state_lock:
-                                    if server._active_play_stop is my_stop:
-                                        server._active_play_stop = None
-                                    server._speaking.clear()
-                                    server._last_spoke_ended = time.monotonic()
+                                    interrupted_self = my_stop.is_set()
+                                finally:
+                                    with server._state_lock:
+                                        if server._active_play_stop is my_stop:
+                                            server._active_play_stop = None
+                                        server._speaking.clear()
+                                        server._last_spoke_ended = time.monotonic()
+                        if superseded:
+                            # Close connection without draining a potentially stalled superseded stream.
+                            self.close_connection = True
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "ok": True,
+                                    "bytes_played": 0,
+                                    "interrupted": True,
+                                    "backend": server.backend.name,
+                                },
+                            )
+                            return
                         self._send_json(
                             HTTPStatus.OK,
                             {
                                 "ok": True,
                                 "bytes_played": total,
-                                "interrupted": my_stop.is_set(),
+                                "interrupted": interrupted_self,
                                 "backend": server.backend.name,
                             },
                         )

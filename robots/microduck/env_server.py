@@ -36,7 +36,13 @@ from robots.microduck.a7z_drivers import (
     OpenCvCameraDriver,
     UdpJsonMotionDriver,
 )
-from robots.microduck.contracts import MICRODUCK_CAMERA_NAMES, env_runtime_contract
+from robots.microduck.contracts import (
+    MICRODUCK_CAMERA_NAMES,
+    env_runtime_contract,
+    validate_gesture,
+    validate_head_command,
+    validate_walk_command,
+)
 from rpent.components.env.facade import BaseEnvFacade
 
 
@@ -154,6 +160,7 @@ class MicroDuckEnvFacade(BaseEnvFacade):
         vyaw: float = 0.0,
         duration_s: float = 1.0,
     ) -> dict[str, Any]:
+        vx, vy, vyaw, duration_s = validate_walk_command(vx, vy, vyaw, duration_s)
         self._stop_event.clear()
         return self._motion.walk(vx, vy, vyaw, duration_s, stop_event=self._stop_event)
 
@@ -164,10 +171,14 @@ class MicroDuckEnvFacade(BaseEnvFacade):
         roll_deg: float = 0.0,
         duration_s: float = 0.5,
     ) -> dict[str, Any]:
+        pitch_deg, yaw_deg, roll_deg, duration_s = validate_head_command(
+            pitch_deg, yaw_deg, roll_deg, duration_s
+        )
         return self._motion.set_head(pitch_deg, yaw_deg, roll_deg, duration_s)
 
     def perform_gesture(self, gesture: str) -> dict[str, Any]:
-        return self._motion.perform_gesture(gesture)
+        name = validate_gesture(gesture)
+        return self._motion.perform_gesture(name)
 
     def request_stop(self) -> dict[str, Any]:
         self._stop_event.set()

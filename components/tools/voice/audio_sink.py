@@ -165,9 +165,12 @@ class RemoteAudioSink:
             interrupted=interrupt,
         )
 
-    def stop(self) -> bool:
-        """Interrupt playback on the remote speaker immediately."""
-        response = self._client.post(f"{self.endpoint}/audio/stop", timeout=5.0)
+    def stop(self, *, include_recording: bool = False) -> bool:
+        """Interrupt active playback (and optionally active recording) on the remote node."""
+        params = {"include_recording": "1"} if include_recording else None
+        response = self._client.post(
+            f"{self.endpoint}/audio/stop", params=params, timeout=5.0
+        )
         response.raise_for_status()
         payload = response.json()
         return bool(isinstance(payload, dict) and payload.get("stopped", False))
@@ -272,8 +275,9 @@ class LocalAudioSink:
             interrupted=interrupt,
         )
 
-    def stop(self) -> bool:
+    def stop(self, *, include_recording: bool = False) -> bool:
         """Terminate any active local playback process."""
+        del include_recording
         with self._lock:
             proc = self._active_proc
             self._active_proc = None

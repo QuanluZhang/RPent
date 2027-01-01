@@ -464,3 +464,149 @@ def test_voice_provider_on_cancel_stops_listen_and_close_releases_resources() ->
         assert sink._client.is_closed
         assert tts._client.is_closed
         server.close()
+
+
+def test_superseded_slow_play_does_not_block_new_interrupt_or_stop() -> None:
+    first_started = threading.Event()
+    release_stalled = threading.Event()
+
+    class _InterruptibleBackend(MockAudioBackend):
+        def play_stream(self, chunks, *, audio_format: str, stop_event) -> int:
+            del audio_format
+            collected = bytearray()
+            for chunk in chunks:
+                if chunk == b"FIRST":
+                    first_started.set()
+                    stop_event.wait(timeout=3.0)
+                    break
+                if stop_event.is_set():
+                    break
+                collected.extend(chunk)
+            with self._lock:
+                self.played_utterances.append(bytes(collected))
+            return len(collected)
+
+    backend = _InterruptibleBackend()
+    server = HttpAudioServer(
+        host="127.0.0.1", port=0, backend=backend, echo_guard_s=0.0
+    )
+    server.start_background()
+    sink1 = RemoteAudioSink(server.url)
+    sink2 = RemoteAudioSink(server.url)
+    sink3 = RemoteAudioSink(server.url)
+    try:
+        t1 = threading.Thread(target=lambda: sink1.play_stream([b"FIRST"]), daemon=True)
+        t1.start()
+        assert first_started.wait(timeout=2.0)
+
+        def _stalled_chunks():
+            yield b"STALLED-1"
+            release_stalled.wait(timeout=5.0)
+            yield b"STALLED-2"
+
+        def _run_stalled() -> None:
+            try:
+                sink2.play_stream(_stalled_chunks())
+            except Exception:
+                pass
+
+        t2 = threading.Thread(target=_run_stalled, daemon=True)
+        t2.start()
+        time.sleep(0.05)
+
+        # Interrupt with a fresh utterance while t2's body is stalled.
+        # Must NOT deadlock waiting for t2 to drain its body.
+        t0 = time.monotonic()
+        res3 = sink3.play_stream([b"THIRD-WINNER"], interrupt=True)
+        elapsed = time.monotonic() - t0
+        assert res3.bytes_sent == len(b"THIRD-WINNER")
+        assert elapsed < 2.0
+        assert b"THIRD-WINNER" in backend.played_utterances
+        assert not any(b"STALLED" in u for u in backend.played_utterances)
+    finally:
+        release_stalled.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        for s in (sink1, sink2, sink3):
+            s.close()
+        server.close()
+
+
+def test_stop_speaking_and_interrupt_play_do_not_kill_active_listen_or_cue() -> None:
+    cue_started = threading.Event()
+    cue_aborted = False
+
+    class _CueGuardBackend(MockAudioBackend):
+        def stop_playback(self) -> bool:
+            nonlocal cue_aborted
+            if self._active:
+                cue_aborted = True
+            return super().stop_playback()
+
+        def play_stream(self, chunks, *, audio_format: str, stop_event) -> int:
+            del audio_format
+            data = b"".join(chunks)
+            with self._lock:
+                self._active = True
+            try:
+                if data.startswith(b"RIFF") and not cue_started.is_set():
+                    cue_started.set()
+                    time.sleep(0.10)
+                    if cue_aborted or stop_event.is_set():
+                        raise RuntimeError("aplay failed: cue killed mid-playback")
+            finally:
+                with self._lock:
+                    self._active = False
+                    self.played_utterances.append(data)
+            return len(data)
+
+        def record_wav(
+            self,
+            duration_s: float,
+            sample_rate: int = 16000,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> bytes:
+            time.sleep(0.08)
+            return super().record_wav(
+                duration_s, sample_rate=sample_rate, stop_event=stop_event
+            )
+
+    backend = _CueGuardBackend(canned_wav=b"RIFF-clean-mic")
+    server = HttpAudioServer(
+        host="127.0.0.1",
+        port=0,
+        backend=backend,
+        echo_guard_s=0.0,
+        listen_cue=True,
+    )
+    server.start_background()
+    sink_listen = RemoteAudioSink(server.url)
+    sink_ctrl = RemoteAudioSink(server.url)
+    listen_out: list[bytes] = []
+    listen_err: list[BaseException] = []
+
+    def _run_listen() -> None:
+        try:
+            listen_out.append(sink_listen.listen(duration_s=0.5).wav_bytes)
+        except BaseException as exc:
+            listen_err.append(exc)
+
+    try:
+        t = threading.Thread(target=_run_listen, daemon=True)
+        t.start()
+        assert cue_started.wait(timeout=2.0)
+
+        # Neither stop_speaking (/audio/stop default) nor interrupt=1 play may kill the cue or listen.
+        assert sink_ctrl.stop(include_recording=False) is False
+        sink_ctrl.play_stream([b"AFTER-LISTEN"], interrupt=True)
+
+        t.join(timeout=3.0)
+        assert not listen_err, f"listen failed unexpectedly: {listen_err}"
+        assert listen_out == [b"RIFF-clean-mic"]
+        assert not cue_aborted
+        assert backend.played_utterances[-1] == b"AFTER-LISTEN"
+    finally:
+        sink_listen.close()
+        sink_ctrl.close()
+        server.close()

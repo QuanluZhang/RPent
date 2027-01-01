@@ -355,3 +355,44 @@ def test_microduck_walk_cancellation_calls_emergency_stop_and_no_silent_local_au
         make_rpc_client(rpc_url).call("shutdown", timeout_s=5.0)
         thread.join(timeout=3.0)
         facade.close()
+
+
+def test_microduck_facade_validates_motion_bounds_at_rpc_boundary() -> None:
+    class _UncheckedDriver:
+        name = "unchecked"
+
+        def walk(self, vx, vy, vyaw, duration_s, *, stop_event):
+            raise AssertionError("driver.walk must not be called with invalid bounds")
+
+        def set_head(self, pitch_deg, yaw_deg, roll_deg, duration_s):
+            raise AssertionError(
+                "driver.set_head must not be called with invalid bounds"
+            )
+
+        def perform_gesture(self, gesture):
+            raise AssertionError(
+                "driver.perform_gesture must not be called with invalid gesture"
+            )
+
+        def emergency_stop(self):
+            return None
+
+        def get_state(self):
+            return {}
+
+        def close(self):
+            return None
+
+    facade = MicroDuckEnvFacade(
+        motion=_UncheckedDriver(),  # type: ignore[arg-type]
+        vision=MockVisionDriver(width=64, height=48),
+    )
+    try:
+        with pytest.raises(ValueError, match="vx"):
+            facade.walk(vx=9.9)
+        with pytest.raises(ValueError, match="pitch_deg"):
+            facade.set_head(pitch_deg=120.0)
+        with pytest.raises(ValueError, match="unknown gesture"):
+            facade.perform_gesture("backflip")
+    finally:
+        facade.close()

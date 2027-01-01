@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -62,9 +63,17 @@ class VoiceToolProvider(BaseToolProvider):
             audio_sink.supports_listen if include_listen is None else include_listen
         )
         self._speech_lock = threading.Lock()
+        self._recording_seq_lock = threading.Lock()
         self._utterance_seq = 0
         self._recording_seq = 0
         self._closed = False
+
+    def _stop_sink(self, *, include_recording: bool = False) -> bool:
+        if include_recording:
+            params = inspect.signature(self._sink.stop).parameters
+            if "include_recording" in params:
+                return bool(self._sink.stop(include_recording=True))  # type: ignore[call-arg]
+        return bool(self._sink.stop())
 
     def close(self) -> None:
         """Stop active audio I/O and close underlying HTTP clients idempotently."""
@@ -72,7 +81,7 @@ class VoiceToolProvider(BaseToolProvider):
             return
         self._closed = True
         try:
-            self._sink.stop()
+            self._stop_sink(include_recording=True)
         except Exception:
             pass
         for handle in (self._sink, self._tts, self._stt):
@@ -141,10 +150,10 @@ class VoiceToolProvider(BaseToolProvider):
             raise ToolCancelled("speech interrupted")
 
         if interrupt:
-            self._sink.stop()
+            self._stop_sink(include_recording=False)
 
         unregister = (
-            operation.on_cancel(lambda: self._sink.stop())
+            operation.on_cancel(lambda: self._stop_sink(include_recording=False))
             if operation is not None
             else (lambda: None)
         )
@@ -169,7 +178,7 @@ class VoiceToolProvider(BaseToolProvider):
                 playback = self._sink.play_stream(
                     self._archive_stream(raw_chunks, audio_path, cancel_event),
                     audio_format=fmt,
-                    interrupt=interrupt,
+                    interrupt=False,
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     raise ToolCancelled("speech interrupted")
@@ -198,7 +207,7 @@ class VoiceToolProvider(BaseToolProvider):
     )
     def stop_speaking(self) -> ToolResult:
         """Immediately stop ongoing speech playback on the robot speaker."""
-        stopped = self._sink.stop()
+        stopped = self._stop_sink(include_recording=False)
         return ToolResult(data={"stopped": stopped})
 
     @tool(
@@ -223,7 +232,7 @@ class VoiceToolProvider(BaseToolProvider):
             raise ToolCancelled("listening interrupted")
 
         unregister = (
-            operation.on_cancel(lambda: self._sink.stop())
+            operation.on_cancel(lambda: self._stop_sink(include_recording=True))
             if operation is not None
             else (lambda: None)
         )
@@ -240,9 +249,11 @@ class VoiceToolProvider(BaseToolProvider):
 
         audio_path: Path | None = None
         if self._audio_dir is not None:
-            self._recording_seq += 1
+            with self._recording_seq_lock:
+                self._recording_seq += 1
+                seq = self._recording_seq
             self._audio_dir.mkdir(parents=True, exist_ok=True)
-            audio_path = self._audio_dir / f"listen_{self._recording_seq:04d}.wav"
+            audio_path = self._audio_dir / f"listen_{seq:04d}.wav"
             audio_path.write_bytes(recording.wav_bytes)
 
         payload: dict[str, Any] = {
