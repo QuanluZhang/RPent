@@ -231,6 +231,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--alsa-playback-device", default=None)
     parser.add_argument("--alsa-capture-device", default=None)
+    parser.add_argument(
+        "--listen-cue",
+        action="store_true",
+        help="Play a short chime right before opening the microphone on /audio/listen.",
+    )
     parser.add_argument("--parent-watch", action="store_true")
     return parser
 
@@ -264,6 +269,7 @@ def main(argv: list[str] | None = None) -> None:
             host=args.host,
             port=args.audio_port,
             backend=audio_backend,
+            listen_cue=args.listen_cue,
         )
         audio_server.start_background()
 

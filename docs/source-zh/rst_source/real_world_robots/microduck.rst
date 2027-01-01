@@ -75,7 +75,7 @@ MicroDuck
    rpent install --robot microduck --venv .venv-microduck
    source .venv-microduck/bin/activate
 
-2. **macOS 流式 TTS 服务（基于 MLX 运行 Qwen3-TTS / CosyVoice 2）**：在独立虚拟环境中启动 ``mlx-audio``，避免语音依赖与 RPent 冲突：
+2. **macOS 本地语音服务（基于 MLX 同时提供流式 TTS 与可选 STT）**：在独立虚拟环境中启动 ``mlx-audio``，避免语音依赖与 RPent 冲突。同一个 ``8000`` 端口同时提供 ``/v1/audio/speech``（如 Qwen3-TTS / CosyVoice 2）与 ``/v1/audio/transcriptions``（如 ``mlx-community/Qwen3-ASR-0.6B-8bit``）：
 
 .. code-block:: bash
 
@@ -83,7 +83,7 @@ MicroDuck
    uv pip install "mlx-audio[server]"
    python -m mlx_audio.server --host 0.0.0.0 --port 8000
 
-3. **Radxa Cubie A7Z 板端（ARM64 Linux）**：安装 ``alsa-utils``\ （提供 ``aplay`` 与 ``arecord``），克隆仓库并安装核心运行时、Pillow 与相机依赖：
+3. **Radxa Cubie A7Z 板端（ARM64 Linux）**：安装 ``alsa-utils``\ （提供 ``aplay`` 与 ``arecord``）。若需运行完整边缘 RPC 服务（相机 + 运动 + 音频），使用 Python 3.10–3.12 克隆仓库并安装核心运行时与相机依赖；若板端为系统自带 Python 3.9 且仅需先行接入扬声器/麦克风，可直接独立拷贝运行 ``robots/microduck/a7z_audio.py``\ （纯标准库，零第三方依赖）：
 
 .. code-block:: bash
 
@@ -102,7 +102,7 @@ MicroDuck
 运行一个任务
 ------------
 
-1. **在 Radxa Cubie A7Z 上启动边缘服务**：在 ``8080`` 端口提供机器人 RPC，在 ``8081`` 端口提供流式扬声器播放与半双工麦克风服务，并通过 UDP 将速度指令转发给板端 50 Hz 步行策略守护进程：
+1. **在 Radxa Cubie A7Z 上启动边缘服务**：在 ``8080`` 端口提供机器人 RPC，在 ``8081`` 端口提供流式扬声器播放与半双工麦克风服务，并通过 UDP 将速度指令转发给板端 50 Hz 步行策略守护进程。ALSA 后端默认自动跳过 HDMI 声卡并绑定到 USB 声卡（``plughw:CARD=<id>,DEV=<n>``）；传入 ``--listen-cue`` 可在每次开麦录音前播放一声短提示音，便于操作员把握开口时机：
 
 .. code-block:: bash
 
@@ -110,9 +110,19 @@ MicroDuck
      --host 0.0.0.0 --port 8080 --audio-port 8081 \
      --motion-backend udp_json --policy-udp-port 9001 \
      --camera-backend opencv --camera-device 0 \
-     --audio-backend alsa
+     --audio-backend alsa --listen-cue
 
-2. **在 macOS（或服务器）上启动 RPent**：将 ``--env-endpoint`` 指向 A7Z，将 ``--tts-endpoint`` 指向本机 ``mlx_audio.server``；RPent 会自动发现 A7Z 声明的 ``audio_port`` 并实时推流播报：
+如仅需独立启动板端扬声器/麦克风服务（兼容板端自带 Python 3.9，无需安装完整 RPent），可直接运行：
+
+.. code-block:: bash
+
+   python3 robots/microduck/a7z_audio.py \
+     --host 0.0.0.0 --port 8081 --backend alsa \
+     --alsa-playback-device auto --alsa-capture-device auto --listen-cue
+
+启动后可通过 ``curl http://<A7Z_IP>:8081/healthz`` 确认自动识别到的 ``playback_device`` 与 ``capture_device``。
+
+2. **在 macOS（或服务器）上启动 RPent**：将 ``--env-endpoint`` 指向 A7Z，将 ``--tts-endpoint`` 与可选的 ``--stt-endpoint`` 指向本机 ``mlx_audio.server``；RPent 会自动发现 A7Z 声明的 ``audio_port`` 并实时推流播报与录音转写：
 
 .. code-block:: bash
 
@@ -122,18 +132,20 @@ MicroDuck
      --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
      --tts-model mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit \
      --tts-voice Vivian \
+     --stt-endpoint http://127.0.0.1:8000/v1/audio/transcriptions \
+     --stt-model mlx-community/Qwen3-ASR-0.6B-8bit \
      --planner api --model anthropic:claude-opus-4-8 \
      --task "环顾四周，向看到的人打招呼，并描述桌面上有什么。"
 
 常用参数：
 
-- ``--planner`` / ``--model``：切换 Claude Opus（``anthropic:claude-opus-4-8``）、GPT（``openai:gpt-5.5``）、``claude_code`` 或 ``codex``\ （见 :doc:`../guides/configure_planner`）。
-- ``--audio-endpoint``：手动覆盖自动发现的 A7Z 音频服务地址；传入 ``--local-audio`` 可改为在上位机扬声器播放。
-- ``--stt-endpoint``：可选 OpenAI 兼容的 ``/v1/audio/transcriptions`` 地址，用于将 ``listen`` 录制的音频转写为文本。
+- ``--planner`` / ``--model``：切换 Claude Opus（``anthropic:claude-opus-4-8``）、Claude Sonnet（``anthropic:claude-sonnet-4-6``）、GPT（``openai:gpt-5.5``）、``claude_code`` 或 ``codex``\ （见 :doc:`../guides/configure_planner`）。语音交互建议搭配 ``--reasoning-effort low`` 以缩短每轮应答间隔。
+- ``--audio-endpoint``：手动覆盖自动发现的 A7Z 音频服务地址（可与 ``--mock`` 组合，在未接运动/相机时单独真机联调扬声器与麦克风）；传入 ``--local-audio`` 可改为在上位机扬声器播放。
+- ``--stt-endpoint`` / ``--stt-model``：可选 OpenAI 兼容的 ``/v1/audio/transcriptions`` 地址与模型（直接复用本机 ``mlx_audio.server`` 的 ``8000`` 端口即可），用于将 ``listen`` 录制的音频转写为文本；未配置时仍会归档原始 WAV 文件。
 - ``--tui`` / ``--dashboard``：进入终端交互或打开实时 Web 监控面板（见 :doc:`../guides/dashboard`）。
 
-macOS 无硬件联调
-~~~~~~~~~~~~~~~~
+macOS 离线联调与分阶段真机语音测试
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 在未连接 A7Z 硬件时，加上 ``--mock`` 与 ``--local-audio`` 即可在 macOS 上完整验证 RPent、上位机图像处理与本地流式 TTS 链路：
 
@@ -143,6 +155,18 @@ macOS 无硬件联调
      --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
      --planner api --model anthropic:claude-opus-4-8 \
      --task "观察红色目标，向前走一小步并打招呼。"
+
+如果 A7Z 已启动独立音频服务 ``a7z_audio.py``，但运动或相机尚未接入，可用 ``--mock`` 搭配 ``--audio-endpoint`` 先行验证真机扬声器 + 麦克风 + 本地 TTS/STT 语音对话闭环：
+
+.. code-block:: bash
+
+   rpent run --robot microduck --mock \
+     --audio-endpoint http://<A7Z_IP>:8081 \
+     --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
+     --stt-endpoint http://127.0.0.1:8000/v1/audio/transcriptions \
+     --stt-model mlx-community/Qwen3-ASR-0.6B-8bit \
+     --planner api --model anthropic:claude-sonnet-4-6 --reasoning-effort low \
+     --task "用中文跟面前的人打个招呼，听听对方说什么并回答。"
 
 查看结果
 --------
