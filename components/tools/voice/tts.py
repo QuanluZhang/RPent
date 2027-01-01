@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -174,7 +175,10 @@ class STTClient:
 
     def transcribe(self, wav_bytes: bytes) -> str:
         """Send WAV bytes to ``/v1/audio/transcriptions`` and return transcript text."""
-        data: dict[str, str] = {"model": self.model}
+        data: dict[str, str] = {
+            "model": self.model,
+            "response_format": "json",
+        }
         if self.language:
             data["language"] = self.language
         response = self._client.post(
@@ -188,11 +192,25 @@ class STTClient:
                 f"STT server returned HTTP {response.status_code} from "
                 f"{self.endpoint}: {response.text.strip()}"
             )
-        content_type = response.headers.get("content-type", "")
+        content_type = response.headers.get("content-type", "").lower()
         if "application/json" in content_type:
             body = response.json()
             if isinstance(body, dict) and isinstance(body.get("text"), str):
                 return body["text"].strip()
+        if "ndjson" in content_type:
+            parts: list[str] = []
+            for raw_line in response.text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                    parts.append(obj["text"])
+            if parts:
+                return "".join(parts).strip()
         return response.text.strip()
 
     def close(self) -> None:

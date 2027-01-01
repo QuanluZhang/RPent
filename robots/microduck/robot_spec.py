@@ -187,6 +187,7 @@ def _prepare_memory(args: argparse.Namespace, config: RunConfig) -> None:
 def _spawn_mock_server(
     output_dir: Path,
 ) -> tuple[ProcessDaemon, Any, int]:
+    output_dir.mkdir(parents=True, exist_ok=True)
     host = "127.0.0.1"
     rpc_port = pick_free_port()
     audio_port = pick_free_port()
@@ -319,7 +320,7 @@ def _init_runtime(
             handle = runtime_kwargs.pop(key, None)
             if handle is not None:
                 handle.close()
-        stop_owned_daemons(daemons)
+        stop_owned_daemons(daemons, dashboard_events)
         raise
 
     return list(daemons.values()), runtime_kwargs

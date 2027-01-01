@@ -31,7 +31,12 @@ from components.tools.voice import (
     TTSConfig,
     VoiceToolProvider,
 )
-from robots.microduck.a7z_audio import A7ZAudioServer, MockAudioBackend
+from robots.microduck.a7z_audio import (
+    A7ZAudioServer,
+    AlsaAudioBackend,
+    MockAudioBackend,
+    parse_alsa_usb_device,
+)
 
 
 def _start_fake_speech_server(
@@ -207,3 +212,107 @@ def test_a7z_audio_half_duplex_echo_gate_waits_for_speaker() -> None:
     finally:
         sink.close()
         server.close()
+
+
+def test_parse_alsa_usb_device_prefers_usb_audio_over_hdmi() -> None:
+    a7z_output = """\
+**** List of PLAYBACK Hardware Devices ****
+card 0: allwinnerhdmi [allwinner-hdmi], device 0: sunxi-snd-plat-i2s []
+  Subdevices: 1/1
+card 1: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+  Subdevices: 1/1
+"""
+    assert parse_alsa_usb_device(a7z_output) == "plughw:CARD=Device,DEV=0"
+
+    hdmi_only = """\
+**** List of PLAYBACK Hardware Devices ****
+card 0: allwinnerhdmi [allwinner-hdmi], device 0: sunxi-snd-plat-i2s []
+"""
+    assert parse_alsa_usb_device(hdmi_only) is None
+
+
+def test_stt_client_parses_mlx_audio_ndjson_fallback() -> None:
+    class _NdjsonHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = (
+                json.dumps({"text": "hello "})
+                + "\n"
+                + json.dumps({"text": "microduck"})
+                + "\n"
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _NdjsonHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host, port = httpd.server_address[:2]
+    stt = STTClient(f"http://{host}:{port}/v1/audio/transcriptions")
+    try:
+        assert stt.transcribe(b"RIFF-fake-wav") == "hello microduck"
+    finally:
+        stt.close()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_alsa_backend_surfaces_nonzero_aplay_exit(monkeypatch) -> None:
+    class _FakePipe:
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _FakeStderr:
+        def read(self) -> bytes:
+            return b"aplay: main:831: audio open error: Device or resource busy"
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        stdin = _FakePipe()
+        stderr = _FakeStderr()
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 1
+
+    monkeypatch.setattr(
+        "robots.microduck.a7z_audio.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr(
+        "robots.microduck.a7z_audio.subprocess.Popen",
+        lambda *args, **kwargs: _FakeProc(),
+    )
+    backend = AlsaAudioBackend(
+        playback_device="plughw:CARD=Device,DEV=0",
+        capture_device="plughw:CARD=Device,DEV=0",
+    )
+    try:
+        backend.play_stream(
+            [b"RIFF-data"],
+            audio_format="wav",
+            stop_event=threading.Event(),
+        )
+    except RuntimeError as exc:
+        assert "Device or resource busy" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError on non-zero aplay exit")

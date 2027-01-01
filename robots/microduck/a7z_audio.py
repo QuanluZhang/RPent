@@ -26,8 +26,11 @@ leaves the 50 Hz locomotion control loop undisturbed:
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
+import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -36,12 +39,57 @@ import wave
 from collections.abc import Iterable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import parse_qs, urlparse
 
-from rpent.utils.logging import get_logger
+try:
+    from rpent.utils.logging import get_logger
+except ImportError:  # pragma: no cover - standalone A7Z execution without full RPent
+
+    def get_logger(name: str) -> logging.Logger:
+        """Fallback logger when running standalone on an A7Z SBC."""
+        return logging.getLogger(name)
+
 
 logger = get_logger("microduck.a7z_audio")
+
+_ALSA_CARD_LINE_RE = re.compile(
+    r"^card\s+(\d+):\s*([^\s\[]+)\s*\[([^\]]*)\],\s*device\s+(\d+):\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def parse_alsa_usb_device(list_output: str) -> str | None:
+    """Return a stable ``plughw:CARD=<id>,DEV=<n>`` string for the first USB audio card."""
+    for raw_line in list_output.splitlines():
+        match = _ALSA_CARD_LINE_RE.match(raw_line.strip())
+        if not match:
+            continue
+        _card_num, card_id, card_label, dev_num, dev_desc = match.groups()
+        combined = f"{card_id} {card_label} {dev_desc}".lower()
+        if "usb" in combined:
+            return f"plughw:CARD={card_id},DEV={dev_num}"
+    return None
+
+
+def discover_alsa_device(kind: Literal["playback", "capture"]) -> str | None:
+    """Auto-detect a USB ALSA playback or capture device via ``aplay -l`` / ``arecord -l``."""
+    binary = shutil.which("aplay" if kind == "playback" else "arecord")
+    if binary is None:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "-l"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_alsa_usb_device(result.stdout)
 
 
 def _silent_wav(duration_s: float, sample_rate: int = 16000) -> bytes:
@@ -144,11 +192,32 @@ class AlsaAudioBackend:
         capture_device: str | None = None,
         pcm_sample_rate: int = 24000,
     ) -> None:
-        self._playback_device = playback_device
-        self._capture_device = capture_device
+        self._playback_device = self._resolve_device(playback_device, "playback")
+        self._capture_device = self._resolve_device(capture_device, "capture")
         self._pcm_sample_rate = pcm_sample_rate
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+
+    @staticmethod
+    def _resolve_device(
+        configured: str | None, kind: Literal["playback", "capture"]
+    ) -> str | None:
+        if configured is not None and configured.strip().lower() not in ("", "auto"):
+            return configured.strip()
+        detected = discover_alsa_device(kind)
+        if detected is not None:
+            logger.info("Auto-detected ALSA %s device: %s", kind, detected)
+        return detected
+
+    @property
+    def playback_device(self) -> str | None:
+        """Resolved ALSA playback device string, or ``None`` for system default."""
+        return self._playback_device
+
+    @property
+    def capture_device(self) -> str | None:
+        """Resolved ALSA capture device string, or ``None`` for system default."""
+        return self._capture_device
 
     def _aplay_cmd(self, audio_format: str) -> list[str]:
         aplay = shutil.which("aplay")
@@ -214,8 +283,19 @@ class AlsaAudioBackend:
             if stop_event.is_set():
                 self.stop_playback()
             else:
-                proc.wait()
+                stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+                returncode = proc.wait()
+                if returncode != 0:
+                    detail = stderr_data.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(
+                        f"aplay failed (exit {returncode}): {detail or 'unknown error'}"
+                    )
         finally:
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
@@ -379,15 +459,16 @@ class A7ZAudioServer:
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
                 if parsed.path == "/healthz":
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "ok": True,
-                            "speaking": server.is_speaking(),
-                            "backend": server.backend.name,
-                            "sample_rate": server.sample_rate,
-                        },
-                    )
+                    payload: dict[str, Any] = {
+                        "ok": True,
+                        "speaking": server.is_speaking(),
+                        "backend": server.backend.name,
+                        "sample_rate": server.sample_rate,
+                    }
+                    if isinstance(server.backend, AlsaAudioBackend):
+                        payload["playback_device"] = server.backend.playback_device
+                        payload["capture_device"] = server.backend.capture_device
+                    self._send_json(HTTPStatus.OK, payload)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -488,3 +569,59 @@ class A7ZAudioServer:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run standalone Radxa Cubie A7Z streaming speaker and mic server."
+    )
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8081)
+    parser.add_argument("--backend", choices=("alsa", "mock"), default="alsa")
+    parser.add_argument("--alsa-playback-device", default="auto")
+    parser.add_argument("--alsa-capture-device", default="auto")
+    parser.add_argument("--pcm-sample-rate", type=int, default=24000)
+    parser.add_argument("--sample-rate", type=int, default=16000)
+    parser.add_argument("--echo-guard-s", type=float, default=0.15)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Start the standalone A7Z HTTP audio server."""
+    args = _build_parser().parse_args(argv)
+    backend: A7ZAudioBackend = (
+        MockAudioBackend()
+        if args.backend == "mock"
+        else AlsaAudioBackend(
+            playback_device=args.alsa_playback_device,
+            capture_device=args.alsa_capture_device,
+            pcm_sample_rate=args.pcm_sample_rate,
+        )
+    )
+    server = A7ZAudioServer(
+        host=args.host,
+        port=args.port,
+        backend=backend,
+        echo_guard_s=args.echo_guard_s,
+        sample_rate=args.sample_rate,
+    )
+    logger.info(
+        "A7Z audio server listening on %s:%s (backend=%s)",
+        server.host,
+        server.port,
+        backend.name,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    main()
