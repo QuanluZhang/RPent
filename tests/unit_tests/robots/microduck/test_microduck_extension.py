@@ -300,6 +300,26 @@ def test_microduck_walk_cancellation_and_no_silent_local_audio_and_rpc_bounds(
         with pytest.raises(ValueError, match="unknown gesture"):
             facade.perform_gesture("backflip")
 
+        # Zero-reencode JPEG passthrough (e.g. V4l2MjpegCameraDriver) skips capture_rgb.
+        class _PassthroughJpegVision(StubVisionDriver):
+            name = "v4l2"
+
+            def capture_jpeg(self, state: dict[str, Any]) -> bytes:
+                del state
+                return b"\xff\xd8passthrough-mjpg\xff\xd9"
+
+            def capture_rgb(self, state: dict[str, Any]):
+                raise AssertionError("observe() must use capture_jpeg passthrough")
+
+        passthrough_facade = MicroDuckEnvFacade(
+            motion=StubMotionDriver(),
+            vision=_PassthroughJpegVision(width=640, height=480),
+        )
+        obs = passthrough_facade.observe()
+        assert obs["frames"]["head"]["bytes"] == b"\xff\xd8passthrough-mjpg\xff\xd9"
+        assert obs["frames"]["head"]["shape"] == [480, 640]
+        passthrough_facade.close()
+
         # 2) Missing edge audio_port without --local-audio must raise instead of falling back.
         bad_args = parser.parse_args(
             [

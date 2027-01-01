@@ -109,8 +109,10 @@ Run a Task
    python -m robots.microduck.env_server \
      --host 0.0.0.0 --port 8080 --audio-port 8081 \
      --motion-backend udp_json --policy-udp-port 9001 \
-     --camera-backend opencv --camera-device 0 \
+     --camera-backend v4l2 --camera-device 0 \
      --audio-backend alsa --listen-cue
+
+``--camera-backend v4l2`` streams native hardware MJPG bytes directly from Linux UVC cameras without OpenCV or CPU JPEG re-encoding; pass ``--camera-backend opencv`` if your camera lacks MJPG output.
 
 To run only the speaker and microphone server standalone on A7Z (works on stock Python 3.9 without installing RPent):
 

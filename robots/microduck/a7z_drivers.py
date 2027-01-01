@@ -16,13 +16,30 @@
 
 from __future__ import annotations
 
+import io
 import json
+import mmap
+import os
 import socket
+import struct
 import threading
 import time
 from typing import Any, Protocol
 
 import numpy as np
+
+
+def _v4l2_ioc(direction: int, kind: str, nr: int, size: int) -> int:
+    return (direction << 30) | (ord(kind) << 8) | nr | (size << 16)
+
+
+_VIDIOC_S_FMT = _v4l2_ioc(3, "V", 5, 208)
+_VIDIOC_REQBUFS = _v4l2_ioc(3, "V", 8, 20)
+_VIDIOC_QUERYBUF = _v4l2_ioc(3, "V", 9, 88)
+_VIDIOC_QBUF = _v4l2_ioc(3, "V", 15, 88)
+_VIDIOC_DQBUF = _v4l2_ioc(3, "V", 17, 88)
+_VIDIOC_STREAMON = _v4l2_ioc(1, "V", 18, 4)
+_VIDIOC_STREAMOFF = _v4l2_ioc(1, "V", 19, 4)
 
 
 class MicroDuckMotionDriver(Protocol):
@@ -326,3 +343,105 @@ class OpenCvCameraDriver:
     def close(self) -> None:
         with self._lock:
             self._cap.release()
+
+
+class V4l2MjpegCameraDriver:
+    """Zero-dependency Linux V4L2 hardware MJPG capture driver (no OpenCV required)."""
+
+    name = "v4l2"
+
+    def __init__(
+        self,
+        *,
+        device_index: int = 0,
+        width: int = 640,
+        height: int = 480,
+        warmup_frames: int = 5,
+    ) -> None:
+        self._device = f"/dev/video{int(device_index)}"
+        self.width = int(width)
+        self.height = int(height)
+        self._warmup_frames = max(1, int(warmup_frames))
+        self._lock = threading.Lock()
+
+    def capture_jpeg(self, state: dict[str, Any]) -> bytes:
+        """Capture a native hardware-encoded JPEG frame directly from V4L2."""
+        import fcntl
+
+        del state
+        with self._lock:
+            fd = os.open(self._device, os.O_RDWR)
+            bufs: list[mmap.mmap] = []
+            streaming = False
+            try:
+                fmt = bytearray(208)
+                struct.pack_into("I", fmt, 0, 1)  # V4L2_BUF_TYPE_VIDEO_CAPTURE
+                struct.pack_into("II4sI", fmt, 8, self.width, self.height, b"MJPG", 1)
+                fcntl.ioctl(fd, _VIDIOC_S_FMT, fmt)
+                actual_w, actual_h, pixfmt = struct.unpack_from("II4s", fmt, 8)
+                if pixfmt != b"MJPG":
+                    raise RuntimeError(
+                        f"{self._device} negotiated {pixfmt!r} instead of MJPG"
+                    )
+                self.width, self.height = int(actual_w), int(actual_h)
+
+                req = bytearray(20)
+                struct.pack_into("III", req, 0, 4, 1, 1)  # 4 MMAP buffers
+                fcntl.ioctl(fd, _VIDIOC_REQBUFS, req)
+                count = struct.unpack_from("I", req, 0)[0]
+
+                for idx in range(count):
+                    qb = bytearray(88)
+                    struct.pack_into("II", qb, 0, idx, 1)
+                    struct.pack_into("I", qb, 60, 1)
+                    fcntl.ioctl(fd, _VIDIOC_QUERYBUF, qb)
+                    length = struct.unpack_from("I", qb, 72)[0]
+                    offset = struct.unpack_from("I", qb, 64)[0]
+                    bufs.append(
+                        mmap.mmap(
+                            fd,
+                            length,
+                            mmap.MAP_SHARED,
+                            mmap.PROT_READ | mmap.PROT_WRITE,
+                            offset=offset,
+                        )
+                    )
+                    fcntl.ioctl(fd, _VIDIOC_QBUF, qb)
+
+                fcntl.ioctl(fd, _VIDIOC_STREAMON, struct.pack("I", 1))
+                streaming = True
+                frame = b""
+                for _ in range(self._warmup_frames):
+                    dq = bytearray(88)
+                    struct.pack_into("II", dq, 0, 0, 1)
+                    struct.pack_into("I", dq, 60, 1)
+                    fcntl.ioctl(fd, _VIDIOC_DQBUF, dq)
+                    buf_idx = struct.unpack_from("I", dq, 0)[0]
+                    used = struct.unpack_from("I", dq, 8)[0]
+                    frame = bufs[buf_idx][:used]
+                    fcntl.ioctl(fd, _VIDIOC_QBUF, dq)
+                if not frame.startswith(b"\xff\xd8"):
+                    raise RuntimeError("V4L2 capture returned non-JPEG data")
+                return frame
+            finally:
+                if streaming:
+                    try:
+                        fcntl.ioctl(fd, _VIDIOC_STREAMOFF, struct.pack("I", 1))
+                    except OSError:
+                        pass
+                for mm in bufs:
+                    try:
+                        mm.close()
+                    except OSError:
+                        pass
+                os.close(fd)
+
+    def capture_rgb(self, state: dict[str, Any]) -> np.ndarray:
+        """Decode a captured V4L2 MJPG frame into a uint8 RGB array."""
+        from PIL import Image
+
+        with Image.open(io.BytesIO(self.capture_jpeg(state))) as img:
+            return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+    def close(self) -> None:
+        return None

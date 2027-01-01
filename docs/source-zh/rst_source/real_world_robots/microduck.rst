@@ -109,8 +109,10 @@ MicroDuck
    python -m robots.microduck.env_server \
      --host 0.0.0.0 --port 8080 --audio-port 8081 \
      --motion-backend udp_json --policy-udp-port 9001 \
-     --camera-backend opencv --camera-device 0 \
+     --camera-backend v4l2 --camera-device 0 \
      --audio-backend alsa --listen-cue
+
+其中 ``--camera-backend v4l2`` 直接读取 Linux UVC 相机硬件 MJPG 字节流（无需安装 OpenCV，也不占用板端 CPU 二次编解码）；如相机不支持 MJPG，可改用 ``--camera-backend opencv``。
 
 如仅需独立启动板端扬声器/麦克风服务（兼容板端自带 Python 3.9，无需安装完整 RPent），可直接运行通用边缘音频服务端：
 

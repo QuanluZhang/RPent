@@ -35,6 +35,7 @@ from robots.microduck.a7z_drivers import (
     StubMotionDriver,
     StubVisionDriver,
     UdpJsonMotionDriver,
+    V4l2MjpegCameraDriver,
 )
 from robots.microduck.contracts import (
     MICRODUCK_CAMERA_NAMES,
@@ -118,14 +119,21 @@ class MicroDuckEnvFacade(BaseEnvFacade):
 
     def observe(self) -> dict[str, Any]:
         state = self.get_state()
-        rgb = self._vision.capture_rgb(state)
+        capture_jpeg = getattr(self._vision, "capture_jpeg", None)
+        if callable(capture_jpeg):
+            jpeg_bytes = capture_jpeg(state)
+            shape = [self._vision.height, self._vision.width]
+        else:
+            rgb = self._vision.capture_rgb(state)
+            jpeg_bytes = _encode_jpeg(rgb, quality=self._jpeg_quality)
+            shape = list(rgb.shape[:2])
         return {
             "state": state,
             "frames": {
                 "head": {
                     "format": "jpeg",
-                    "shape": list(rgb.shape[:2]),
-                    "bytes": _encode_jpeg(rgb, quality=self._jpeg_quality),
+                    "shape": shape,
+                    "bytes": jpeg_bytes,
                 }
             },
             "terminated": False,
@@ -228,7 +236,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--policy-udp-port", type=int, default=9001)
     parser.add_argument(
         "--camera-backend",
-        choices=("mock", "opencv"),
+        choices=("mock", "v4l2", "opencv"),
         default="opencv",
     )
     parser.add_argument("--camera-device", type=int, default=0)
@@ -259,13 +267,18 @@ def main(argv: list[str] | None = None) -> None:
         if args.motion_backend == "mock"
         else UdpJsonMotionDriver(host=args.policy_udp_host, port=args.policy_udp_port)
     )
-    vision: MicroDuckVisionDriver = (
-        StubVisionDriver(width=args.width, height=args.height)
-        if args.camera_backend == "mock"
-        else OpenCvCameraDriver(
+    if args.camera_backend == "mock":
+        vision: MicroDuckVisionDriver = StubVisionDriver(
+            width=args.width, height=args.height
+        )
+    elif args.camera_backend == "v4l2":
+        vision = V4l2MjpegCameraDriver(
             device_index=args.camera_device, width=args.width, height=args.height
         )
-    )
+    else:
+        vision = OpenCvCameraDriver(
+            device_index=args.camera_device, width=args.width, height=args.height
+        )
     audio_server: HttpAudioServer | None = None
     if not args.no_audio_server:
         audio_backend = (
