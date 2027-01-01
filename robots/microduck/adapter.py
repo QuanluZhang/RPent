@@ -46,6 +46,7 @@ from rpent.tools import (
     ImageDeliveryPolicy,
     Toolkit,
     ToolResult,
+    current_tool_operation,
     tool,
 )
 from rpent.tools.robot import (
@@ -185,7 +186,17 @@ class MicroDuckMotionProvider(BaseToolProvider):
             duration_s: Bounded walking duration in seconds.
         """
         self._check_cancelled()
-        result = self._adapter.walk(vx, vy, vyaw, duration_s)
+        operation = current_tool_operation()
+        unregister = (
+            operation.on_cancel(lambda: self._adapter.request_stop())
+            if operation is not None
+            else (lambda: None)
+        )
+        try:
+            result = self._adapter.walk(vx, vy, vyaw, duration_s)
+        finally:
+            unregister()
+        self._check_cancelled()
         return ToolResult(
             data={
                 "vx": vx,

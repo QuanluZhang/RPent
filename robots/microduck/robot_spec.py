@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from components.tools.voice.tts import DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE
 from robots.microduck.prompt_bundle import (
     code_system_prompt,
     system_prompt,
@@ -49,8 +50,6 @@ from rpent.utils.rpc import make_rpc_client
 DEFAULT_TASK = (
     "Look around, greet anyone you see, and briefly describe what is in front of you."
 )
-DEFAULT_TTS_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
-DEFAULT_TTS_VOICE = "Vivian"
 
 
 def _slugify(text: str) -> str:
@@ -299,12 +298,18 @@ def _init_runtime(
                         env_url, runtime_kwargs["env_client"].server_meta
                     )
 
-            if args.local_audio or not audio_endpoint:
+            if args.local_audio:
                 audio_sink = LocalAudioSink()
-            else:
+            elif audio_endpoint:
                 remote_sink = RemoteAudioSink(audio_endpoint)
                 remote_sink.healthz()
                 audio_sink = remote_sink
+            else:
+                raise ValueError(
+                    "Unable to resolve a remote MicroDuck audio endpoint; pass "
+                    "--audio-endpoint http://<a7z-ip>:8081, enable the edge audio "
+                    "server on A7Z, or pass --local-audio explicitly."
+                )
 
             runtime_kwargs["tts_client"] = tts_client
             runtime_kwargs["audio_sink"] = audio_sink
@@ -356,10 +361,9 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
         "perform_gesture",
         "stop_motion",
         "inspect_region",
-        "analyze_image_regions",
     ]
     if args.tts_endpoint:
-        components.append({"name": "voice", "label": "VOICE", "scope": "shared"})
+        components.append({"name": "voice", "label": "VOICE", "scope": "unique"})
         primitives.extend(["speak", "stop_speaking", "listen"])
     return {
         "task": {

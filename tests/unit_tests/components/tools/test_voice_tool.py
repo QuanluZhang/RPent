@@ -25,18 +25,18 @@ from pathlib import Path
 from typing import Any
 
 from components.tools.voice import (
+    AlsaAudioBackend,
+    HttpAudioServer,
+    MockAudioBackend,
     RemoteAudioSink,
     StreamingTTSClient,
     STTClient,
     TTSConfig,
     VoiceToolProvider,
-)
-from robots.microduck.a7z_audio import (
-    A7ZAudioServer,
-    AlsaAudioBackend,
-    MockAudioBackend,
     parse_alsa_usb_device,
 )
+from robots.microduck.a7z_audio import A7ZAudioServer
+from rpent.tools import Toolkit
 
 
 def _start_fake_speech_server(
@@ -296,10 +296,11 @@ def test_alsa_backend_surfaces_nonzero_aplay_exit(monkeypatch) -> None:
             return 1
 
     monkeypatch.setattr(
-        "robots.microduck.a7z_audio.shutil.which", lambda name: f"/usr/bin/{name}"
+        "components.tools.voice.audio_server.shutil.which",
+        lambda name: f"/usr/bin/{name}",
     )
     monkeypatch.setattr(
-        "robots.microduck.a7z_audio.subprocess.Popen",
+        "components.tools.voice.audio_server.subprocess.Popen",
         lambda *args, **kwargs: _FakeProc(),
     )
     backend = AlsaAudioBackend(
@@ -350,4 +351,116 @@ def test_a7z_audio_listen_cue_plays_chime_before_recording() -> None:
         assert backend.played_utterances[0].startswith(b"RIFF")
     finally:
         sink.close()
+        server.close()
+
+
+def test_http_audio_server_blocks_concurrent_play_during_listen_and_isolates_interrupts() -> (
+    None
+):
+    events: list[tuple[str, float]] = []
+    rec_started = threading.Event()
+
+    class _HalfDuplexBackend(MockAudioBackend):
+        def record_wav(
+            self,
+            duration_s: float,
+            sample_rate: int = 16000,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> bytes:
+            del stop_event
+            events.append(("record_start", time.monotonic()))
+            rec_started.set()
+            time.sleep(0.12)
+            events.append(("record_end", time.monotonic()))
+            return super().record_wav(duration_s, sample_rate=sample_rate)
+
+        def play_stream(self, chunks, *, audio_format: str, stop_event) -> int:
+            events.append(("play_start", time.monotonic()))
+            total = super().play_stream(
+                chunks, audio_format=audio_format, stop_event=stop_event
+            )
+            events.append(("play_end", time.monotonic()))
+            return total
+
+    assert A7ZAudioServer is HttpAudioServer
+    server = HttpAudioServer(
+        host="127.0.0.1",
+        port=0,
+        backend=_HalfDuplexBackend(),
+        echo_guard_s=0.0,
+    )
+    server.start_background()
+    sink = RemoteAudioSink(server.url)
+    try:
+        listen_thread = threading.Thread(
+            target=lambda: sink.listen(duration_s=0.3), daemon=True
+        )
+        listen_thread.start()
+        assert rec_started.wait(timeout=2.0)
+        sink.play_stream([b"RIFF-after-listen"])
+        listen_thread.join(timeout=3.0)
+
+        times = dict(events)
+        assert times["play_start"] >= times["record_end"]
+    finally:
+        sink.close()
+        server.close()
+
+
+def test_voice_provider_on_cancel_stops_listen_and_close_releases_resources() -> None:
+    rec_entered = threading.Event()
+    rec_stopped = threading.Event()
+
+    class _BlockingRecBackend(MockAudioBackend):
+        def stop_recording(self) -> bool:
+            rec_stopped.set()
+            return super().stop_recording()
+
+        def record_wav(
+            self,
+            duration_s: float,
+            sample_rate: int = 16000,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> bytes:
+            del duration_s, sample_rate
+            rec_entered.set()
+            if stop_event is not None:
+                stop_event.wait(timeout=5.0)
+            else:
+                rec_stopped.wait(timeout=5.0)
+            raise InterruptedError("recording interrupted")
+
+    server = HttpAudioServer(
+        host="127.0.0.1",
+        port=0,
+        backend=_BlockingRecBackend(),
+        echo_guard_s=0.0,
+    )
+    server.start_background()
+    tts = StreamingTTSClient(TTSConfig(endpoint="http://127.0.0.1:9/v1/audio/speech"))
+    sink = RemoteAudioSink(server.url)
+    provider = VoiceToolProvider(tts_client=tts, audio_sink=sink)
+    toolkit = Toolkit(memory=None)
+    toolkit.mount(provider)
+    results: list[Any] = []
+
+    def _run_listen() -> None:
+        results.append(toolkit.execute_tool("listen", {"duration_s": 5.0}))
+
+    try:
+        t = threading.Thread(target=_run_listen, daemon=True)
+        t.start()
+        assert rec_entered.wait(timeout=2.0)
+        toolkit.cancel_active_and_wait()
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert rec_stopped.is_set()
+        assert results and results[0].data["code"] == "tool_cancelled"
+        assert results[0].data["interrupted"] is True
+    finally:
+        toolkit.close()
+        assert sink._client.is_closed
+        assert tts._client.is_closed
         server.close()

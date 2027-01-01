@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from robots.microduck.a7z_audio import A7ZAudioServer, MockAudioBackend
+from components.tools.voice import HttpAudioServer, MockAudioBackend
 from robots.microduck.a7z_drivers import MockMotionDriver, MockVisionDriver
 from robots.microduck.env_client import MicroDuckEnvClient
 from robots.microduck.env_server import MicroDuckEnvFacade
@@ -38,17 +38,26 @@ from rpent.utils.logging import init_output_dir
 from rpent.utils.rpc import make_rpc_client
 
 
-def _start_loopback_microduck_server() -> tuple[
-    MicroDuckEnvFacade, A7ZAudioServer, MockAudioBackend, str, threading.Thread
+def _start_loopback_microduck_server(
+    *, step_sleep_s: float = 0.0, with_audio: bool = True
+) -> tuple[
+    MicroDuckEnvFacade,
+    HttpAudioServer | None,
+    MockAudioBackend | None,
+    str,
+    threading.Thread,
 ]:
     port = pick_free_port()
-    audio_backend = MockAudioBackend()
-    audio_server = A7ZAudioServer(
-        host="127.0.0.1", port=0, backend=audio_backend, echo_guard_s=0.0
-    )
-    audio_server.start_background()
+    audio_backend: MockAudioBackend | None = None
+    audio_server: HttpAudioServer | None = None
+    if with_audio:
+        audio_backend = MockAudioBackend()
+        audio_server = HttpAudioServer(
+            host="127.0.0.1", port=0, backend=audio_backend, echo_guard_s=0.0
+        )
+        audio_server.start_background()
     facade = MicroDuckEnvFacade(
-        motion=MockMotionDriver(),
+        motion=MockMotionDriver(step_sleep_s=step_sleep_s),
         vision=MockVisionDriver(width=160, height=120),
         audio_server=audio_server,
     )
@@ -127,8 +136,10 @@ def test_microduck_discovery_cli_validation_and_dashboard_spec(tmp_path: Path) -
     dashboard = spec.resolve_dashboard(parsed)
     assert dashboard is not None
     assert [c["name"] for c in dashboard["runtime_components"]] == ["env", "voice"]
+    assert all(c["scope"] == "unique" for c in dashboard["runtime_components"])
     assert "speak" in dashboard["primitives"]
     assert "walk" in dashboard["primitives"]
+    assert "analyze_image_regions" not in dashboard["primitives"]
 
 
 def test_microduck_end_to_end_rpc_vision_motion_and_streaming_voice(
@@ -186,17 +197,13 @@ def test_microduck_end_to_end_rpc_vision_motion_and_streaming_voice(
             "perform_gesture",
             "stop_motion",
             "inspect_region",
-            "analyze_image_regions",
             "speak",
             "stop_speaking",
             "listen",
         } <= names
+        assert "analyze_image_regions" not in names
 
-        # 1. Host-side image processing over A7Z snapshot.
-        grid_res = toolkit.execute_tool("analyze_image_regions", {"step": 0, "grid": 3})
-        assert grid_res.data["image_shape"] == [120, 160]
-        assert len(grid_res.data["cells"]) == 9
-
+        # 1. Host-side image inspection over A7Z snapshot.
         crop_res = toolkit.execute_tool(
             "inspect_region",
             {"box_rc": [20, 40, 80, 120], "zoom": 2.0, "draw_grid": True},
@@ -264,6 +271,87 @@ def test_microduck_end_to_end_rpc_vision_motion_and_streaming_voice(
         make_rpc_client(rpc_url).call("shutdown", timeout_s=5.0)
         thread.join(timeout=3.0)
         facade.close()
-        audio_server.close()
+        if audio_server is not None:
+            audio_server.close()
         tts_server.shutdown()
         tts_server.server_close()
+
+
+def test_microduck_walk_cancellation_calls_emergency_stop_and_no_silent_local_audio(
+    tmp_path: Path,
+) -> None:
+    facade, _audio_server, _audio_backend, rpc_url, thread = (
+        _start_loopback_microduck_server(step_sleep_s=0.05, with_audio=False)
+    )
+    spec = get_robot_spec("microduck")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--memory-dir", default=None)
+    parser.add_argument("--output-dir", default=None)
+    spec.add_cli_args(parser, False)
+
+    # Without an edge audio_port and without --local-audio, voice init must fail explicitly.
+    bad_args = parser.parse_args(
+        [
+            "--env-endpoint",
+            rpc_url,
+            "--tts-endpoint",
+            "http://127.0.0.1:8000/v1/audio/speech",
+            "--output-dir",
+            str(tmp_path / "bad_run"),
+            "--memory-dir",
+            str(tmp_path / "mem"),
+        ]
+    )
+    bad_cfg = spec.parse_config(bad_args)
+    bad_cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match="--local-audio"):
+        spec.init_runtime(bad_args, bad_cfg.output_dir, NullDashboardEventSink(), None)
+
+    # Cancelling an in-flight walk invokes env.request_stop out-of-band immediately.
+    args = parser.parse_args(
+        [
+            "--env-endpoint",
+            rpc_url,
+            "--output-dir",
+            str(tmp_path / "run"),
+            "--memory-dir",
+            str(tmp_path / "mem"),
+        ]
+    )
+    config = spec.parse_config(args)
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    init_output_dir(config.output_dir)
+    _daemons, runtime_kwargs = spec.init_runtime(
+        args, config.output_dir, NullDashboardEventSink(), None
+    )
+    toolkit = get_toolkit(
+        "microduck",
+        runtime_kwargs=runtime_kwargs,
+        dashboard_events=NullDashboardEventSink(),
+        config=config,
+    )
+    results: list[Any] = []
+
+    def _run_walk() -> None:
+        results.append(toolkit.execute_tool("walk", {"vx": 0.2, "duration_s": 3.0}))
+
+    try:
+        t = threading.Thread(target=_run_walk, daemon=True)
+        t.start()
+        deadline = 2.0
+        elapsed = 0.0
+        while not facade._motion.get_state()["steps"] and elapsed < deadline:
+            threading.Event().wait(0.02)
+            elapsed += 0.02
+        toolkit.cancel_active_and_wait()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert results and results[0].data["code"] == "tool_cancelled"
+        assert results[0].data["interrupted"] is True
+        assert facade._stop_event.is_set()
+    finally:
+        toolkit.close()
+        runtime_kwargs["env_client"].close()
+        make_rpc_client(rpc_url).call("shutdown", timeout_s=5.0)
+        thread.join(timeout=3.0)
+        facade.close()

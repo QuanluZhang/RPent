@@ -23,9 +23,9 @@ from typing import Any
 
 import numpy as np
 
-from robots.microduck.a7z_audio import (
-    A7ZAudioServer,
+from components.tools.voice.audio_server import (
     AlsaAudioBackend,
+    HttpAudioServer,
     MockAudioBackend,
 )
 from robots.microduck.a7z_drivers import (
@@ -61,7 +61,7 @@ class MicroDuckEnvFacade(BaseEnvFacade):
         *,
         motion: MicroDuckMotionDriver,
         vision: MicroDuckVisionDriver,
-        audio_server: A7ZAudioServer | None = None,
+        audio_server: HttpAudioServer | None = None,
         jpeg_quality: int = 85,
     ) -> None:
         self._motion = motion
@@ -255,7 +255,7 @@ def main(argv: list[str] | None = None) -> None:
             device_index=args.camera_device, width=args.width, height=args.height
         )
     )
-    audio_server: A7ZAudioServer | None = None
+    audio_server: HttpAudioServer | None = None
     if not args.no_audio_server:
         audio_backend = (
             MockAudioBackend()
@@ -265,7 +265,7 @@ def main(argv: list[str] | None = None) -> None:
                 capture_device=args.alsa_capture_device,
             )
         )
-        audio_server = A7ZAudioServer(
+        audio_server = HttpAudioServer(
             host=args.host,
             port=args.audio_port,
             backend=audio_backend,

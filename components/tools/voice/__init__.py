@@ -12,10 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Streaming TTS/STT clients, audio sinks, and planner voice tool provider."""
+"""Reusable streaming voice tool component (TTS/STT clients, audio sinks, HTTP audio server)."""
 
-from __future__ import annotations
-
+from components.tools.voice.audio_server import (
+    AlsaAudioBackend,
+    AudioServerBackend,
+    HttpAudioServer,
+    MockAudioBackend,
+    discover_alsa_device,
+    parse_alsa_usb_device,
+)
 from components.tools.voice.audio_sink import (
     AudioSink,
     LocalAudioSink,
@@ -24,11 +30,23 @@ from components.tools.voice.audio_sink import (
     RemoteAudioSink,
 )
 from components.tools.voice.provider import VoiceToolProvider
-from components.tools.voice.tts import StreamingTTSClient, STTClient, TTSConfig
+from components.tools.voice.tts import (
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
+    StreamingTTSClient,
+    STTClient,
+    TTSConfig,
+)
 
 __all__ = [
+    "AlsaAudioBackend",
+    "AudioServerBackend",
     "AudioSink",
+    "DEFAULT_TTS_MODEL",
+    "DEFAULT_TTS_VOICE",
+    "HttpAudioServer",
     "LocalAudioSink",
+    "MockAudioBackend",
     "PlaybackResult",
     "RecordingResult",
     "RemoteAudioSink",
@@ -36,4 +54,6 @@ __all__ = [
     "StreamingTTSClient",
     "TTSConfig",
     "VoiceToolProvider",
+    "discover_alsa_device",
+    "parse_alsa_usb_device",
 ]

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenAI-compatible streaming TTS and STT HTTP clients (works with ``mlx-audio``)."""
+"""OpenAI-compatible streaming TTS and STT HTTP clients."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from urllib.parse import urlparse
 import httpx
 
 ResponseFormat = Literal["wav", "pcm", "mp3"]
-DEFAULT_TTS_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
-DEFAULT_TTS_VOICE = "Vivian"
+DEFAULT_TTS_MODEL = "tts-1"
+DEFAULT_TTS_VOICE = "alloy"
 
 
 def should_trust_env_proxy(url: str) -> bool:
@@ -70,8 +70,8 @@ class TTSConfig:
 class StreamingTTSClient:
     """Stream synthesized audio chunks from an OpenAI-compatible TTS server.
 
-    Compatible with ``python -m mlx_audio.server`` (Qwen3-TTS, CosyVoice 2) on
-    macOS as well as cloud OpenAI-compatible ``/v1/audio/speech`` endpoints.
+    Compatible with any OpenAI-style ``/v1/audio/speech`` endpoint (Linux
+    Kokoro-FastAPI / vLLM-Omni, cloud APIs, or macOS ``mlx_audio.server``).
     """
 
     def __init__(self, config: TTSConfig) -> None:

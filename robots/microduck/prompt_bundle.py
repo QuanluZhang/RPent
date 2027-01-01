@@ -18,20 +18,30 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from robots.microduck.prompts.system import SYSTEM
+from robots.microduck.prompts import system as system_parts
 from robots.microduck.prompts.user import USER, USER_CORE
+from rpent.prompt.utils import Numbered, PromptNode
 
 
-def system_prompt(variables: Mapping[str, object] | None = None) -> str:
-    """Return the MicroDuck system prompt."""
+def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
+    """Return the MicroDuck system prompt for tool-calling mode."""
     del variables
-    return SYSTEM
+    return {
+        "ROLE": system_parts.ROLE,
+        "RUNTIME": system_parts.RUNTIME,
+        "SAFETY RULES": Numbered(system_parts.RULES),
+        "WORKFLOW": Numbered(system_parts.WORKFLOW),
+    }
 
 
-def code_system_prompt(variables: Mapping[str, object] | None = None) -> str:
-    """Return MicroDuck operating guidance for Python cells."""
+def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
+    """Return MicroDuck runtime and safety rules for Python code cells."""
     del variables
-    return SYSTEM
+    return {
+        "ROLE": system_parts.ROLE,
+        "RUNTIME": system_parts.RUNTIME,
+        "SAFETY RULES": Numbered(system_parts.RULES),
+    }
 
 
 def user_prompt(variables: Mapping[str, object] | None = None) -> str:

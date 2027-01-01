@@ -1,7 +1,7 @@
 MicroDuck
 =========
 
-Run end-to-end physical tasks on the bipedal **MicroDuck** robot using a split architecture: MicroDuck's locomotion controller, raw camera capture, and streaming audio client run on **Radxa Cubie A7Z**, while RPent, image processing, and streaming text-to-speech (TTS) run on a **macOS** laptop or server with Claude Opus or GPT planners.
+Run end-to-end physical tasks on the bipedal **MicroDuck** robot using a split architecture: MicroDuck's locomotion controller, raw camera capture, and streaming audio server run on **Radxa Cubie A7Z**, while RPent, image inspection, and optional voice synthesis/recognition run on a **Linux (x86_64)** or **macOS** host with Claude Opus or GPT planners.
 
 Overview
 --------
@@ -25,7 +25,7 @@ Check the supported controller, planners, tasks, and hardware layout before inst
 
    .. grid-item-card:: Hardware
 
-      Radxa Cubie A7Z (camera, microphone, speaker, servos) + macOS (Apple Silicon) or Linux host over Wi-Fi 6.
+      Radxa Cubie A7Z (camera, microphone, speaker, servos) + Linux x86_64 or macOS host over Wi-Fi 6.
 
 Tasks
 ~~~~~
@@ -55,7 +55,7 @@ The table separates what the planner observes, which tools drive MicroDuck, and 
    * - Item
      - Description
    * - Observation
-     - ``view_env_state`` and ``observe`` return the head RGB camera frame together with posture, head angles, and telemetry. ``inspect_region`` and ``analyze_image_regions`` run image cropping, zooming, and coarse scene analysis on the RPent host.
+     - ``view_env_state`` and ``observe`` return the head RGB camera frame together with posture, head angles, and telemetry. ``inspect_region`` runs image cropping and zooming on the RPent host without loading A7Z.
    * - Action
      - ``walk`` executes bounded velocity commands with automatic zero-velocity stop, ``set_head`` aims the head camera, ``perform_gesture`` triggers postures, and ``stop_motion`` halts locomotion immediately. When TTS is configured, ``speak``, ``stop_speaking``, and ``listen`` stream voice to and from the A7Z speaker and microphone without blocking motion.
    * - Reward / success
@@ -66,7 +66,7 @@ The table separates what the planner observes, which tools drive MicroDuck, and 
 Installation
 ------------
 
-1. **RPent host (macOS Apple Silicon or Linux server):** install the MicroDuck robot environment with its streaming voice tool component:
+1. **RPent host (Linux x86_64 or macOS):** install the MicroDuck robot environment with its streaming voice tool component:
 
 .. code-block:: bash
 
@@ -75,7 +75,7 @@ Installation
    rpent install --robot microduck --venv .venv-microduck
    source .venv-microduck/bin/activate
 
-2. **Local voice server on macOS (streaming TTS + optional STT via MLX):** run ``mlx-audio`` in a separate virtual environment so voice weights stay isolated from RPent. The same port ``8000`` serves both ``/v1/audio/speech`` (e.g. Qwen3-TTS / CosyVoice 2) and ``/v1/audio/transcriptions`` (e.g. ``mlx-community/Qwen3-ASR-0.6B-8bit``):
+2. **Optional OpenAI-compatible voice server (TTS & STT):** ``--tts-endpoint`` and ``--stt-endpoint`` work with any OpenAI-compatible ``/v1/audio/speech`` and ``/v1/audio/transcriptions`` endpoint (e.g., Kokoro-FastAPI or vLLM-Omni on Linux, cloud APIs, or local ``mlx-audio`` on Apple Silicon macOS). On macOS, run ``mlx-audio`` in a separate virtual environment so port ``8000`` serves both Qwen3-TTS and Qwen3-ASR:
 
 .. code-block:: bash
 
@@ -83,7 +83,7 @@ Installation
    uv pip install "mlx-audio[server]"
    python -m mlx_audio.server --host 0.0.0.0 --port 8000
 
-3. **Radxa Cubie A7Z edge board (ARM64 Linux):** install ``alsa-utils`` (for ``aplay`` / ``arecord``). For the full edge RPC server (camera + motion + audio), use Python 3.10–3.12 to clone RPent and install the core runtime plus Pillow and OpenCV. If your A7Z runs stock Python 3.9 and you only want to bring up the speaker and microphone first, ``robots/microduck/a7z_audio.py`` can be copied and run standalone with zero third-party dependencies:
+3. **Radxa Cubie A7Z edge board (ARM64 Linux):** install ``alsa-utils`` (for ``aplay`` / ``arecord``). For the full edge RPC server (camera + motion + audio), use Python 3.10–3.12 to clone RPent and install the core runtime plus Pillow and OpenCV. If your A7Z runs stock Python 3.9 and you only want to bring up the speaker and microphone first, ``components/tools/voice/audio_server.py`` can be copied and run standalone with zero third-party dependencies:
 
 .. code-block:: bash
 
@@ -116,13 +116,13 @@ To run only the speaker and microphone server standalone on A7Z (works on stock 
 
 .. code-block:: bash
 
-   python3 robots/microduck/a7z_audio.py \
+   python3 components/tools/voice/audio_server.py \
      --host 0.0.0.0 --port 8081 --backend alsa \
      --alsa-playback-device auto --alsa-capture-device auto --listen-cue
 
 Verify the auto-detected ``playback_device`` and ``capture_device`` via ``curl http://<A7Z_IP>:8081/healthz``.
 
-2. **Start RPent on macOS (or a server).** Point ``--env-endpoint`` at A7Z and ``--tts-endpoint`` (plus optional ``--stt-endpoint``) at your local ``mlx_audio.server``; RPent automatically discovers A7Z's ``audio_port`` for streaming playback and microphone capture:
+2. **Start RPent on the host (Linux or macOS).** Point ``--env-endpoint`` at A7Z and ``--tts-endpoint`` (plus optional ``--stt-endpoint``) at your OpenAI-compatible voice server (shown below with local ``mlx_audio.server``; swap ``--tts-model`` / ``--stt-model`` for Linux or cloud endpoints); RPent automatically discovers A7Z's ``audio_port`` for streaming playback and microphone capture:
 
 .. code-block:: bash
 
@@ -144,10 +144,10 @@ Common options:
 - ``--stt-endpoint`` / ``--stt-model``: optional OpenAI-compatible ``/v1/audio/transcriptions`` URL and model (reuses the same local ``mlx_audio.server`` on port ``8000``) to transcribe audio recorded by ``listen``; when omitted, raw WAV files are still archived.
 - ``--tui`` / ``--dashboard``: run interactively in the terminal or open the live web monitor (see :doc:`../guides/dashboard`).
 
-Offline Dry Run and Staged Voice Testing on macOS
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Offline Dry Run and Staged Voice Testing
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To test the full RPent + image processing + local streaming TTS loop on macOS without A7Z hardware, pass ``--mock`` and ``--local-audio``:
+To test the full RPent + image inspection + streaming TTS loop without A7Z hardware, pass ``--mock`` and ``--local-audio``:
 
 .. code-block:: bash
 
@@ -156,7 +156,7 @@ To test the full RPent + image processing + local streaming TTS loop on macOS wi
      --planner api --model anthropic:claude-opus-4-8 \
      --task "Inspect the red target, walk forward briefly, and say hello."
 
-When standalone ``a7z_audio.py`` is running on A7Z but motion/camera RPC is not yet mounted, combine ``--mock`` with ``--audio-endpoint`` to test real on-board speaker/microphone + local TTS/STT dialogue:
+When standalone ``audio_server.py`` is running on A7Z but motion/camera RPC is not yet mounted, combine ``--mock`` with ``--audio-endpoint`` to test real on-board speaker/microphone + TTS/STT dialogue:
 
 .. code-block:: bash
 

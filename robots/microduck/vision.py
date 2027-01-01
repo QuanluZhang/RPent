@@ -12,14 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host-side (macOS/server) image processing tools for MicroDuck snapshots."""
+"""Host-side image inspection tools for MicroDuck snapshots."""
 
 from __future__ import annotations
 
 import io
 from typing import Annotated, Any
 
-import numpy as np
 from pydantic import Field
 
 from rpent.tools import BaseToolProvider, ToolResult, tool
@@ -33,25 +32,11 @@ def _encode_png(image: Any) -> bytes:
     return buf.getvalue()
 
 
-def _dominant_color_label(r: float, g: float, b: float) -> str:
-    hi = max(r, g, b)
-    lo = min(r, g, b)
-    if hi < 55:
-        return "dark"
-    if hi - lo < 25:
-        return "light" if hi > 185 else "gray"
-    if r >= g and r >= b:
-        return "yellow" if g > 0.75 * r and b < 0.55 * r else "red"
-    if g >= r and g >= b:
-        return "green"
-    return "blue"
-
-
 class MicroDuckVisionProvider(BaseToolProvider):
     """Run lightweight host-side image inspection over recorded MicroDuck frames.
 
-    All image processing executes on the RPent host (macOS or server) against
-    the snapshot store so Radxa Cubie A7Z only captures and compresses raw RGB.
+    All image processing executes on the RPent host against the snapshot store
+    so Radxa Cubie A7Z only captures and compresses raw RGB frames.
     """
 
     def __init__(self, store: SnapshotStore) -> None:
@@ -126,57 +111,4 @@ class MicroDuckVisionProvider(BaseToolProvider):
                 "zoom": float(zoom),
             },
             [(png, meta)],
-        )
-
-    @tool(readonly=True, lock_group=None, observation_mode="none")
-    def analyze_image_regions(
-        self,
-        step: int = -1,
-        camera: str = "head",
-        grid: Annotated[int, Field(ge=2, le=5)] = 3,
-    ) -> ToolResult:
-        """Summarize brightness, dominant color, and edge density per image grid cell.
-
-        Args:
-            step: Recorded snapshot index (``-1`` uses the latest snapshot).
-            camera: Camera name (default ``"head"``).
-            grid: Grid dimension (e.g. ``3`` produces a 3x3 layout from top-left to bottom-right).
-        """
-        frame = self._store.get_observation(camera=camera, step=step)
-        rgb = frame.rgb.astype(np.float32)
-        height, width = rgb.shape[:2]
-        gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-
-        cells: list[dict[str, Any]] = []
-        row_edges = np.linspace(0, height, grid + 1, dtype=int)
-        col_edges = np.linspace(0, width, grid + 1, dtype=int)
-        for r_idx in range(grid):
-            r0, r1 = int(row_edges[r_idx]), int(row_edges[r_idx + 1])
-            for c_idx in range(grid):
-                c0, c1 = int(col_edges[c_idx]), int(col_edges[c_idx + 1])
-                patch_rgb = rgb[r0:r1, c0:c1]
-                patch_gray = gray[r0:r1, c0:c1]
-                mean_rgb = patch_rgb.mean(axis=(0, 1))
-                gx = np.abs(np.diff(patch_gray, axis=1)).mean() if c1 - c0 > 1 else 0.0
-                gy = np.abs(np.diff(patch_gray, axis=0)).mean() if r1 - r0 > 1 else 0.0
-                cells.append(
-                    {
-                        "cell": [r_idx, c_idx],
-                        "box_rc": [r0, c0, r1, c1],
-                        "brightness": round(float(patch_gray.mean()), 1),
-                        "mean_rgb": [round(float(v), 1) for v in mean_rgb],
-                        "color": _dominant_color_label(
-                            float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
-                        ),
-                        "edge_activity": round(float(gx + gy), 2),
-                    }
-                )
-        return ToolResult(
-            data={
-                "camera": camera,
-                "step": frame.step,
-                "image_shape": [height, width],
-                "grid": int(grid),
-                "cells": cells,
-            }
         )

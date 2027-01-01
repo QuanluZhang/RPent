@@ -1,7 +1,7 @@
 MicroDuck
 =========
 
-通过分布式架构用 RPent 驱动 **MicroDuck** 双足机器人：底层动作模型、原始相机采集与流式音频端运行在 **Radxa Cubie A7Z** 上；RPent 主控、图像处理与流式文字转语音（TTS）运行在 **macOS** 笔记本或服务器上，由 Claude Opus、GPT 等大模型规划器端到端驱动任务。
+通过分布式架构用 RPent 驱动 **MicroDuck** 双足机器人：底层动作模型、原始相机采集与流式音频端运行在 **Radxa Cubie A7Z** 上；RPent 主控、图像处理与可选语音服务运行在 **Linux（x86_64）** 或 **macOS** 上位机上，由 Claude Opus、GPT 等大模型规划器端到端驱动任务。
 
 概览
 ----
@@ -25,7 +25,7 @@ MicroDuck
 
    .. grid-item-card:: 硬件
 
-      Radxa Cubie A7Z（相机、麦克风、扬声器、舵机）+ macOS（Apple Silicon）或 Linux 上位机（Wi-Fi 6 互联）。
+      Radxa Cubie A7Z（相机、麦克风、扬声器、舵机）+ Linux x86_64 或 macOS 上位机（Wi-Fi 6 互联）。
 
 任务
 ~~~~
@@ -55,7 +55,7 @@ MicroDuck
    * - 项目
      - 说明
    * - 观测
-     - ``view_env_state`` 与 ``observe`` 返回头部 RGB 相机画面、机身姿态、头部角度与遥测状态。``inspect_region`` 与 ``analyze_image_regions`` 在 RPent 上位机完成局部裁剪放大与区域色彩/亮度分析，不占用 A7Z 算力。
+     - ``view_env_state`` 与 ``observe`` 返回头部 RGB 相机画面、机身姿态、头部角度与遥测状态。``inspect_region`` 在 RPent 上位机完成局部裁剪放大与网格辅助，不占用 A7Z 算力。
    * - 动作
      - ``walk`` 发送有界速度指令并在时长结束后自动归零停步，``set_head`` 调整头部朝向，``perform_gesture`` 执行预设表情动作，``stop_motion`` 立即急停。配置 TTS 后，``speak``、``stop_speaking`` 与 ``listen`` 在不阻塞移动、不额外抓拍的前提下向 A7Z 扬声器流式播报并从麦克风拾音。
    * - 奖励与成功判定
@@ -66,7 +66,7 @@ MicroDuck
 安装
 ----
 
-1. **RPent 上位机（macOS Apple Silicon 或 Linux 服务器）**：安装 MicroDuck 机器人环境及其流式语音工具组件：
+1. **RPent 上位机（Linux x86_64 或 macOS）**：安装 MicroDuck 机器人环境及其流式语音工具组件：
 
 .. code-block:: bash
 
@@ -75,7 +75,7 @@ MicroDuck
    rpent install --robot microduck --venv .venv-microduck
    source .venv-microduck/bin/activate
 
-2. **macOS 本地语音服务（基于 MLX 同时提供流式 TTS 与可选 STT）**：在独立虚拟环境中启动 ``mlx-audio``，避免语音依赖与 RPent 冲突。同一个 ``8000`` 端口同时提供 ``/v1/audio/speech``（如 Qwen3-TTS / CosyVoice 2）与 ``/v1/audio/transcriptions``（如 ``mlx-community/Qwen3-ASR-0.6B-8bit``）：
+2. **可选：OpenAI 兼容语音服务（TTS 与 STT）**：``--tts-endpoint`` 与 ``--stt-endpoint`` 支持任意 OpenAI 兼容的 ``/v1/audio/speech`` 与 ``/v1/audio/transcriptions`` 服务（例如 Linux 上的 Kokoro-FastAPI / vLLM-Omni、云端 API，或 Apple Silicon macOS 本机 ``mlx-audio``）。在 macOS 上可用独立虚拟环境启动 ``mlx-audio``，同一个 ``8000`` 端口同时承载 Qwen3-TTS 与 Qwen3-ASR：
 
 .. code-block:: bash
 
@@ -83,7 +83,7 @@ MicroDuck
    uv pip install "mlx-audio[server]"
    python -m mlx_audio.server --host 0.0.0.0 --port 8000
 
-3. **Radxa Cubie A7Z 板端（ARM64 Linux）**：安装 ``alsa-utils``\ （提供 ``aplay`` 与 ``arecord``）。若需运行完整边缘 RPC 服务（相机 + 运动 + 音频），使用 Python 3.10–3.12 克隆仓库并安装核心运行时与相机依赖；若板端为系统自带 Python 3.9 且仅需先行接入扬声器/麦克风，可直接独立拷贝运行 ``robots/microduck/a7z_audio.py``\ （纯标准库，零第三方依赖）：
+3. **Radxa Cubie A7Z 板端（ARM64 Linux）**：安装 ``alsa-utils``\ （提供 ``aplay`` 与 ``arecord``）。若需运行完整边缘 RPC 服务（相机 + 运动 + 音频），使用 Python 3.10–3.12 克隆仓库并安装核心运行时与相机依赖；若板端为系统自带 Python 3.9 且仅需先行接入扬声器/麦克风，可直接独立拷贝运行 ``components/tools/voice/audio_server.py``\ （纯标准库，零第三方依赖）：
 
 .. code-block:: bash
 
@@ -112,17 +112,17 @@ MicroDuck
      --camera-backend opencv --camera-device 0 \
      --audio-backend alsa --listen-cue
 
-如仅需独立启动板端扬声器/麦克风服务（兼容板端自带 Python 3.9，无需安装完整 RPent），可直接运行：
+如仅需独立启动板端扬声器/麦克风服务（兼容板端自带 Python 3.9，无需安装完整 RPent），可直接运行通用边缘音频服务端：
 
 .. code-block:: bash
 
-   python3 robots/microduck/a7z_audio.py \
+   python3 components/tools/voice/audio_server.py \
      --host 0.0.0.0 --port 8081 --backend alsa \
      --alsa-playback-device auto --alsa-capture-device auto --listen-cue
 
 启动后可通过 ``curl http://<A7Z_IP>:8081/healthz`` 确认自动识别到的 ``playback_device`` 与 ``capture_device``。
 
-2. **在 macOS（或服务器）上启动 RPent**：将 ``--env-endpoint`` 指向 A7Z，将 ``--tts-endpoint`` 与可选的 ``--stt-endpoint`` 指向本机 ``mlx_audio.server``；RPent 会自动发现 A7Z 声明的 ``audio_port`` 并实时推流播报与录音转写：
+2. **在上位机（Linux 或 macOS）上启动 RPent**：将 ``--env-endpoint`` 指向 A7Z，将 ``--tts-endpoint`` 与可选的 ``--stt-endpoint`` 指向 OpenAI 兼容语音服务（下例以本机 ``mlx_audio.server`` 为例，Linux/云端服务替换对应模型名即可）；RPent 会自动发现 A7Z 声明的 ``audio_port`` 并实时推流播报与录音转写：
 
 .. code-block:: bash
 
@@ -144,10 +144,10 @@ MicroDuck
 - ``--stt-endpoint`` / ``--stt-model``：可选 OpenAI 兼容的 ``/v1/audio/transcriptions`` 地址与模型（直接复用本机 ``mlx_audio.server`` 的 ``8000`` 端口即可），用于将 ``listen`` 录制的音频转写为文本；未配置时仍会归档原始 WAV 文件。
 - ``--tui`` / ``--dashboard``：进入终端交互或打开实时 Web 监控面板（见 :doc:`../guides/dashboard`）。
 
-macOS 离线联调与分阶段真机语音测试
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+离线联调与分阶段真机语音测试
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-在未连接 A7Z 硬件时，加上 ``--mock`` 与 ``--local-audio`` 即可在 macOS 上完整验证 RPent、上位机图像处理与本地流式 TTS 链路：
+在未连接 A7Z 硬件时，加上 ``--mock`` 与 ``--local-audio`` 即可在上位机完整验证 RPent、图像处理与流式 TTS 链路：
 
 .. code-block:: bash
 
@@ -156,7 +156,7 @@ macOS 离线联调与分阶段真机语音测试
      --planner api --model anthropic:claude-opus-4-8 \
      --task "观察红色目标，向前走一小步并打招呼。"
 
-如果 A7Z 已启动独立音频服务 ``a7z_audio.py``，但运动或相机尚未接入，可用 ``--mock`` 搭配 ``--audio-endpoint`` 先行验证真机扬声器 + 麦克风 + 本地 TTS/STT 语音对话闭环：
+如果 A7Z 已启动独立音频服务 ``audio_server.py``，但运动或相机尚未接入，可用 ``--mock`` 搭配 ``--audio-endpoint`` 先行验证真机扬声器 + 麦克风 + 本地 TTS/STT 语音对话闭环：
 
 .. code-block:: bash
 

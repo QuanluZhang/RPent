@@ -66,7 +66,7 @@ class MicroDuckEnvClient(BaseEnvClient):
             reset_on_connect=False,
         )
         self.server_meta = deepcopy(server_meta)
-        self._last_obs = self.observe()
+        self._last_obs: dict[str, Any] | None = None
 
     def observe(self) -> dict[str, Any]:
         """Fetch current telemetry and raw camera frame from A7Z and decode on host."""

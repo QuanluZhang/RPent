@@ -25,7 +25,14 @@ from pydantic import Field
 
 from components.tools.voice.audio_sink import AudioSink
 from components.tools.voice.tts import StreamingTTSClient, STTClient
-from rpent.tools import BaseToolProvider, Tool, ToolResult, tool
+from rpent.tools import (
+    BaseToolProvider,
+    Tool,
+    ToolCancelled,
+    ToolResult,
+    current_tool_operation,
+    tool,
+)
 
 
 class VoiceToolProvider(BaseToolProvider):
@@ -57,6 +64,23 @@ class VoiceToolProvider(BaseToolProvider):
         self._speech_lock = threading.Lock()
         self._utterance_seq = 0
         self._recording_seq = 0
+        self._closed = False
+
+    def close(self) -> None:
+        """Stop active audio I/O and close underlying HTTP clients idempotently."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sink.stop()
+        except Exception:
+            pass
+        for handle in (self._sink, self._tts, self._stt):
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def tools(self) -> tuple[Tool, ...]:
         """Return voice tools, omitting ``listen`` when the sink lacks a mic."""
@@ -69,13 +93,19 @@ class VoiceToolProvider(BaseToolProvider):
         self,
         chunks: Iterator[bytes],
         target_path: Path | None,
+        cancel_event: threading.Event | None = None,
     ) -> Iterator[bytes]:
         if target_path is None:
-            yield from chunks
+            for chunk in chunks:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                yield chunk
             return
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with target_path.open("wb") as handle:
             for chunk in chunks:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 handle.write(chunk)
                 yield chunk
 
@@ -105,29 +135,46 @@ class VoiceToolProvider(BaseToolProvider):
             speed: Optional speaking speed multiplier in [0.5, 2.0].
             instruct: Optional style instruction for models that support it.
         """
+        operation = current_tool_operation()
+        cancel_event = operation.cancel_event if operation is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolCancelled("speech interrupted")
+
         if interrupt:
             self._sink.stop()
 
-        with self._speech_lock:
-            self._utterance_seq += 1
-            fmt = self._tts.config.response_format
-            audio_path = (
-                self._audio_dir / f"utterance_{self._utterance_seq:04d}.{fmt}"
-                if self._audio_dir is not None
-                else None
-            )
-            raw_chunks = self._tts.stream_speech(
-                text,
-                voice=voice,
-                speed=speed,
-                instruct=instruct,
-                response_format=fmt,
-            )
-            playback = self._sink.play_stream(
-                self._archive_stream(raw_chunks, audio_path),
-                audio_format=fmt,
-                interrupt=interrupt,
-            )
+        unregister = (
+            operation.on_cancel(lambda: self._sink.stop())
+            if operation is not None
+            else (lambda: None)
+        )
+        try:
+            with self._speech_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ToolCancelled("speech interrupted")
+                self._utterance_seq += 1
+                fmt = self._tts.config.response_format
+                audio_path = (
+                    self._audio_dir / f"utterance_{self._utterance_seq:04d}.{fmt}"
+                    if self._audio_dir is not None
+                    else None
+                )
+                raw_chunks = self._tts.stream_speech(
+                    text,
+                    voice=voice,
+                    speed=speed,
+                    instruct=instruct,
+                    response_format=fmt,
+                )
+                playback = self._sink.play_stream(
+                    self._archive_stream(raw_chunks, audio_path, cancel_event),
+                    audio_format=fmt,
+                    interrupt=interrupt,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ToolCancelled("speech interrupted")
+        finally:
+            unregister()
 
         payload: dict[str, Any] = {
             "spoken": True,
@@ -170,7 +217,27 @@ class VoiceToolProvider(BaseToolProvider):
         Args:
             duration_s: Recording window in seconds (0.2 to 15.0).
         """
-        recording = self._sink.listen(duration_s=duration_s)
+        operation = current_tool_operation()
+        cancel_event = operation.cancel_event if operation is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolCancelled("listening interrupted")
+
+        unregister = (
+            operation.on_cancel(lambda: self._sink.stop())
+            if operation is not None
+            else (lambda: None)
+        )
+        try:
+            recording = self._sink.listen(duration_s=duration_s)
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolCancelled("listening interrupted")
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolCancelled("listening interrupted") from None
+            raise
+        finally:
+            unregister()
+
         audio_path: Path | None = None
         if self._audio_dir is not None:
             self._recording_seq += 1
@@ -188,6 +255,8 @@ class VoiceToolProvider(BaseToolProvider):
         if audio_path is not None:
             payload["audio_path"] = str(audio_path)
         if self._stt is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolCancelled("listening interrupted")
             payload["transcript"] = self._stt.transcribe(recording.wav_bytes)
         else:
             payload["transcript"] = None
