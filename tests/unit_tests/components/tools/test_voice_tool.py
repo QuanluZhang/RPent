@@ -316,3 +316,38 @@ def test_alsa_backend_surfaces_nonzero_aplay_exit(monkeypatch) -> None:
         assert "Device or resource busy" in str(exc)
     else:
         raise AssertionError("expected RuntimeError on non-zero aplay exit")
+
+
+def test_a7z_audio_listen_cue_plays_chime_before_recording() -> None:
+    events: list[str] = []
+
+    class _CueBackend(MockAudioBackend):
+        def play_stream(self, chunks, *, audio_format: str, stop_event) -> int:
+            events.append(f"play:{audio_format}")
+            return super().play_stream(
+                chunks, audio_format=audio_format, stop_event=stop_event
+            )
+
+        def record_wav(self, duration_s: float, sample_rate: int = 16000) -> bytes:
+            events.append("record")
+            return super().record_wav(duration_s, sample_rate=sample_rate)
+
+    backend = _CueBackend()
+    server = A7ZAudioServer(
+        host="127.0.0.1",
+        port=0,
+        backend=backend,
+        echo_guard_s=0.01,
+        listen_cue=True,
+    )
+    server.start_background()
+    sink = RemoteAudioSink(server.url)
+    try:
+        rec = sink.listen(duration_s=0.5)
+        assert rec.wav_bytes.startswith(b"RIFF")
+        assert events == ["play:wav", "record"]
+        assert len(backend.played_utterances) == 1
+        assert backend.played_utterances[0].startswith(b"RIFF")
+    finally:
+        sink.close()
+        server.close()

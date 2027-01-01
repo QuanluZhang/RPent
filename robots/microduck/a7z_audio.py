@@ -30,8 +30,10 @@ import argparse
 import io
 import json
 import logging
+import math
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -101,6 +103,39 @@ def _silent_wav(duration_s: float, sample_rate: int = 16000) -> bytes:
         wav.setsampwidth(2)
         wav.setframerate(sample_rate)
         wav.writeframes(b"\x00\x00" * frames)
+    return buf.getvalue()
+
+
+def _listen_cue_wav(
+    *,
+    frequency_hz: float = 880.0,
+    duration_s: float = 0.08,
+    sample_rate: int = 16000,
+    amplitude: float = 0.25,
+) -> bytes:
+    """Generate a short soft chime WAV indicating the microphone is about to open."""
+    frames = max(1, int(round(duration_s * sample_rate)))
+    fade = max(1, int(round(0.01 * sample_rate)))
+    samples = bytearray()
+    for i in range(frames):
+        env = 1.0
+        if i < fade:
+            env = i / fade
+        elif i >= frames - fade:
+            env = (frames - 1 - i) / fade
+        value = int(
+            32767
+            * amplitude
+            * env
+            * math.sin(2.0 * math.pi * frequency_hz * (i / sample_rate))
+        )
+        samples.extend(struct.pack("<h", max(-32768, min(32767, value))))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(bytes(samples))
     return buf.getvalue()
 
 
@@ -403,10 +438,13 @@ class A7ZAudioServer:
         backend: A7ZAudioBackend | None = None,
         echo_guard_s: float = 0.15,
         sample_rate: int = 16000,
+        listen_cue: bool = False,
     ) -> None:
         self.backend: A7ZAudioBackend = backend or MockAudioBackend()
         self.echo_guard_s = max(0.0, float(echo_guard_s))
         self.sample_rate = int(sample_rate)
+        self.listen_cue = bool(listen_cue)
+        self._cue_wav = _listen_cue_wav(sample_rate=self.sample_rate)
         self._play_lock = threading.Lock()
         self._speaking = threading.Event()
         self._stop_event = threading.Event()
@@ -438,6 +476,24 @@ class A7ZAudioServer:
             remaining = self.echo_guard_s - (time.monotonic() - self._last_spoke_ended)
             if remaining > 0:
                 time.sleep(remaining)
+
+    def _play_listen_cue(self) -> None:
+        if not self.listen_cue:
+            return
+        with self._play_lock:
+            self._stop_event.clear()
+            self._speaking.set()
+            try:
+                self.backend.play_stream(
+                    [self._cue_wav],
+                    audio_format="wav",
+                    stop_event=self._stop_event,
+                )
+            finally:
+                self._speaking.clear()
+                self._last_spoke_ended = time.monotonic()
+        if self.echo_guard_s > 0:
+            time.sleep(self.echo_guard_s)
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         server = self
@@ -527,6 +583,7 @@ class A7ZAudioServer:
                         return
                     try:
                         server._wait_echo_gate()
+                        server._play_listen_cue()
                         wav_bytes = server.backend.record_wav(
                             duration_s, sample_rate=server.sample_rate
                         )
@@ -583,6 +640,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pcm-sample-rate", type=int, default=24000)
     parser.add_argument("--sample-rate", type=int, default=16000)
     parser.add_argument("--echo-guard-s", type=float, default=0.15)
+    parser.add_argument(
+        "--listen-cue",
+        action="store_true",
+        help="Play a short chime right before opening the microphone on /audio/listen.",
+    )
     return parser
 
 
@@ -604,6 +666,7 @@ def main(argv: list[str] | None = None) -> None:
         backend=backend,
         echo_guard_s=args.echo_guard_s,
         sample_rate=args.sample_rate,
+        listen_cue=args.listen_cue,
     )
     logger.info(
         "A7Z audio server listening on %s:%s (backend=%s)",
