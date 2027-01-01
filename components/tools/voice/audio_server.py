@@ -689,6 +689,8 @@ class HttpAudioServer:
                                 },
                             )
                             return
+                        if interrupted_self:
+                            self.close_connection = True
                         self._send_json(
                             HTTPStatus.OK,
                             {
