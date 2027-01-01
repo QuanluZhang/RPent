@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import sys
 from datetime import datetime
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from components.tools.voice.tts import DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE
+from components.tools.voice import add_voice_cli_args, build_voice_runtime
 from robots.microduck.prompt_bundle import (
     code_system_prompt,
     system_prompt,
@@ -60,7 +59,6 @@ def _slugify(text: str) -> str:
 def _derive_audio_endpoint(
     env_endpoint: str | None, server_meta: dict[str, Any]
 ) -> str | None:
-    """Derive the paired A7Z audio URL from ``env_endpoint`` and advertised ``audio_port``."""
     audio_port = server_meta.get("audio_port")
     if not audio_port or not env_endpoint:
         return None
@@ -81,56 +79,11 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool = False) 
         default=None,
         help="HTTP URL of the MicroDuck A7Z edge server (e.g. http://<a7z-ip>:8080).",
     )
-    parser.add_argument(
-        "--audio-endpoint",
-        default=None,
-        help="HTTP URL of the MicroDuck A7Z audio server (auto-derived from A7Z metadata when omitted).",
-    )
-    parser.add_argument(
-        "--tts-endpoint",
-        default=os.environ.get("MICRODUCK_TTS_ENDPOINT")
-        or os.environ.get("RPENT_TTS_ENDPOINT"),
-        help="OpenAI-compatible streaming TTS URL on macOS/server (e.g. http://127.0.0.1:8000/v1/audio/speech).",
-    )
-    parser.add_argument(
-        "--tts-model",
-        default=os.environ.get("MICRODUCK_TTS_MODEL", DEFAULT_TTS_MODEL),
-        help="TTS model name passed to /v1/audio/speech.",
-    )
-    parser.add_argument(
-        "--tts-voice",
-        default=os.environ.get("MICRODUCK_TTS_VOICE", DEFAULT_TTS_VOICE),
-        help="Default TTS speaker voice.",
-    )
-    parser.add_argument(
-        "--tts-instruct",
-        default=None,
-        help="Optional voice style instruction (supported by Qwen3-TTS / CosyVoice 2).",
-    )
-    parser.add_argument(
-        "--tts-api-key-env",
-        default=None,
-        help="Environment variable holding an optional Bearer token for the TTS server.",
-    )
-    parser.add_argument(
-        "--stt-endpoint",
-        default=os.environ.get("MICRODUCK_STT_ENDPOINT"),
-        help="Optional OpenAI-compatible /v1/audio/transcriptions URL for listen().",
-    )
-    parser.add_argument(
-        "--stt-model",
-        default=os.environ.get("MICRODUCK_STT_MODEL", "whisper-1"),
-        help="STT model name passed to /v1/audio/transcriptions.",
-    )
-    parser.add_argument(
-        "--local-audio",
-        action="store_true",
-        help="Play synthesized TTS audio on the local RPent host instead of the A7Z speaker.",
-    )
+    add_voice_cli_args(parser)
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Spawn an owned local mock MicroDuck edge server for offline testing without A7Z hardware.",
+        help="Spawn an owned local stub MicroDuck edge server for offline or staged voice testing.",
     )
     parser.set_defaults(memory_profile="local")
 
@@ -162,10 +115,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     return RunConfig(
         recipe_tag=tag,
         output_dir=output,
-        prompt_vars={
-            "instruction": instruction,
-            "memory_dir": str(memory),
-        },
+        prompt_vars={"instruction": instruction, "memory_dir": str(memory)},
         task_desc={
             "robot": "microduck",
             "instruction": instruction,
@@ -183,9 +133,7 @@ def _prepare_memory(args: argparse.Namespace, config: RunConfig) -> None:
     Path(config.prompt_vars["memory_dir"]).mkdir(parents=True, exist_ok=True)
 
 
-def _spawn_mock_server(
-    output_dir: Path,
-) -> tuple[ProcessDaemon, Any, int]:
+def _spawn_mock_server(output_dir: Path) -> tuple[ProcessDaemon, Any, int]:
     output_dir.mkdir(parents=True, exist_ok=True)
     host = "127.0.0.1"
     rpc_port = pick_free_port()
@@ -223,14 +171,7 @@ def _init_runtime(
     dashboard_events: DashboardEventSink,
     components: set[str] | None = None,
 ) -> tuple[list[ProcessDaemon], dict[str, Any]]:
-    """Connect to the borrowed A7Z server (or spawn an owned mock) and wire voice."""
-    from components.tools.voice import (
-        LocalAudioSink,
-        RemoteAudioSink,
-        StreamingTTSClient,
-        STTClient,
-        TTSConfig,
-    )
+    """Connect to the borrowed A7Z server (or spawn an owned stub) and wire voice."""
     from robots.microduck.env_client import MicroDuckEnvClient
 
     available = {"env", "voice"} if args.tts_endpoint else {"env"}
@@ -280,15 +221,6 @@ def _init_runtime(
 
         if "voice" in selected and args.tts_endpoint:
             dashboard_events.emit(RuntimeStatusEvent("voice", "starting"))
-            tts_client = StreamingTTSClient(
-                TTSConfig(
-                    endpoint=args.tts_endpoint,
-                    model=args.tts_model,
-                    voice=args.tts_voice,
-                    instruct=args.tts_instruct,
-                    api_key_env=args.tts_api_key_env,
-                )
-            )
             audio_endpoint = args.audio_endpoint
             if not args.local_audio and audio_endpoint is None:
                 if mock_audio_port is not None:
@@ -297,28 +229,9 @@ def _init_runtime(
                     audio_endpoint = _derive_audio_endpoint(
                         env_url, runtime_kwargs["env_client"].server_meta
                     )
-
-            if args.local_audio:
-                audio_sink = LocalAudioSink()
-            elif audio_endpoint:
-                remote_sink = RemoteAudioSink(audio_endpoint)
-                remote_sink.healthz()
-                audio_sink = remote_sink
-            else:
-                raise ValueError(
-                    "Unable to resolve a remote MicroDuck audio endpoint; pass "
-                    "--audio-endpoint http://<a7z-ip>:8081, enable the edge audio "
-                    "server on A7Z, or pass --local-audio explicitly."
-                )
-
-            runtime_kwargs["tts_client"] = tts_client
-            runtime_kwargs["audio_sink"] = audio_sink
-            if args.stt_endpoint:
-                runtime_kwargs["stt_client"] = STTClient(
-                    args.stt_endpoint,
-                    model=args.stt_model,
-                    api_key_env=args.tts_api_key_env,
-                )
+            runtime_kwargs.update(
+                build_voice_runtime(args, audio_endpoint=audio_endpoint)
+            )
             dashboard_events.emit(RuntimeStatusEvent("voice", "ready"))
     except BaseException:
         for key in ("tts_client", "audio_sink", "stt_client", "env_client"):
@@ -360,7 +273,6 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
         "set_head",
         "perform_gesture",
         "stop_motion",
-        "inspect_region",
     ]
     if args.tts_endpoint:
         components.append({"name": "voice", "label": "VOICE", "scope": "unique"})
@@ -410,7 +322,7 @@ def get_toolkit(
     state_output_dir: Path | str | None = None,
     **kwargs: Any,
 ) -> Toolkit:
-    """Build MicroDuck's composed visual, motion, and optional voice toolkit."""
+    """Build MicroDuck's composed observation, motion, and optional voice toolkit."""
     from robots.microduck.adapter import build_microduck_toolkit
 
     del attempts_per_session

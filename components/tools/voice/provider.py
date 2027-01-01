@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-import inspect
+import argparse
+import os
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -24,8 +25,18 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from components.tools.voice.audio_sink import AudioSink
-from components.tools.voice.tts import StreamingTTSClient, STTClient
+from components.tools.voice.audio_sink import (
+    AudioSink,
+    LocalAudioSink,
+    RemoteAudioSink,
+)
+from components.tools.voice.tts import (
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
+    StreamingTTSClient,
+    STTClient,
+    TTSConfig,
+)
 from rpent.tools import (
     BaseToolProvider,
     Tool,
@@ -36,13 +47,94 @@ from rpent.tools import (
 )
 
 
+def add_voice_cli_args(parser: argparse.ArgumentParser) -> None:
+    """Register standard streaming voice CLI options on a robot parser."""
+    parser.add_argument(
+        "--audio-endpoint",
+        default=None,
+        help="HTTP URL of the robot edge audio server (auto-derived when omitted).",
+    )
+    parser.add_argument(
+        "--tts-endpoint",
+        default=os.environ.get("RPENT_TTS_ENDPOINT"),
+        help="OpenAI-compatible streaming TTS URL (e.g. http://127.0.0.1:8000/v1/audio/speech).",
+    )
+    parser.add_argument(
+        "--tts-model",
+        default=os.environ.get("RPENT_TTS_MODEL", DEFAULT_TTS_MODEL),
+        help="TTS model name passed to /v1/audio/speech.",
+    )
+    parser.add_argument(
+        "--tts-voice",
+        default=os.environ.get("RPENT_TTS_VOICE", DEFAULT_TTS_VOICE),
+        help="Default TTS speaker voice.",
+    )
+    parser.add_argument(
+        "--stt-endpoint",
+        default=os.environ.get("RPENT_STT_ENDPOINT"),
+        help="Optional OpenAI-compatible /v1/audio/transcriptions URL for listen().",
+    )
+    parser.add_argument(
+        "--stt-model",
+        default=os.environ.get("RPENT_STT_MODEL", "whisper-1"),
+        help="STT model name passed to /v1/audio/transcriptions.",
+    )
+    parser.add_argument(
+        "--local-audio",
+        action="store_true",
+        help="Play synthesized TTS audio on the local RPent host instead of the robot speaker.",
+    )
+
+
+def build_voice_runtime(
+    args: argparse.Namespace,
+    *,
+    audio_endpoint: str | None,
+) -> dict[str, Any]:
+    """Construct ``tts_client``, ``audio_sink``, and optional ``stt_client``."""
+    tts_client = StreamingTTSClient(
+        TTSConfig(
+            endpoint=args.tts_endpoint,
+            model=args.tts_model,
+            voice=args.tts_voice,
+            api_key_env="RPENT_TTS_API_KEY",
+        )
+    )
+    try:
+        if args.local_audio:
+            audio_sink: AudioSink = LocalAudioSink()
+        elif audio_endpoint:
+            remote = RemoteAudioSink(audio_endpoint)
+            remote.healthz()
+            audio_sink = remote
+        else:
+            raise ValueError(
+                "Unable to resolve a remote robot audio endpoint; pass "
+                "--audio-endpoint http://<robot-ip>:8081, enable the edge audio "
+                "server, or pass --local-audio explicitly."
+            )
+        runtime: dict[str, Any] = {
+            "tts_client": tts_client,
+            "audio_sink": audio_sink,
+        }
+        if args.stt_endpoint:
+            runtime["stt_client"] = STTClient(
+                args.stt_endpoint,
+                model=args.stt_model,
+                api_key_env="RPENT_TTS_API_KEY",
+            )
+        return runtime
+    except BaseException:
+        tts_client.close()
+        raise
+
+
 class VoiceToolProvider(BaseToolProvider):
     """Expose non-blocking streaming TTS and optional microphone listening tools.
 
     Voice tools use ``lock_group=None`` and ``observation_mode="none"`` so the
     robot can keep moving without waiting on speech playback or triggering
-    extra camera captures. Speech calls serialize through an internal audio
-    lock while ``stop_speaking`` bypasses it for immediate interruption.
+    extra camera captures.
     """
 
     def __init__(
@@ -68,20 +160,13 @@ class VoiceToolProvider(BaseToolProvider):
         self._recording_seq = 0
         self._closed = False
 
-    def _stop_sink(self, *, include_recording: bool = False) -> bool:
-        if include_recording:
-            params = inspect.signature(self._sink.stop).parameters
-            if "include_recording" in params:
-                return bool(self._sink.stop(include_recording=True))  # type: ignore[call-arg]
-        return bool(self._sink.stop())
-
     def close(self) -> None:
         """Stop active audio I/O and close underlying HTTP clients idempotently."""
         if self._closed:
             return
         self._closed = True
         try:
-            self._stop_sink(include_recording=True)
+            self._sink.stop(include_recording=True)
         except Exception:
             pass
         for handle in (self._sink, self._tts, self._stt):
@@ -135,8 +220,6 @@ class VoiceToolProvider(BaseToolProvider):
     ) -> ToolResult:
         """Synthesize text via streaming TTS and play it on the robot speaker.
 
-        Runs without locking robot motion or capturing camera observations.
-
         Args:
             text: Short natural utterance to speak aloud.
             interrupt: Stop any currently playing utterance before speaking.
@@ -150,10 +233,10 @@ class VoiceToolProvider(BaseToolProvider):
             raise ToolCancelled("speech interrupted")
 
         if interrupt:
-            self._stop_sink(include_recording=False)
+            self._sink.stop(include_recording=False)
 
         unregister = (
-            operation.on_cancel(lambda: self._stop_sink(include_recording=False))
+            operation.on_cancel(lambda: self._sink.stop(include_recording=False))
             if operation is not None
             else (lambda: None)
         )
@@ -207,8 +290,7 @@ class VoiceToolProvider(BaseToolProvider):
     )
     def stop_speaking(self) -> ToolResult:
         """Immediately stop ongoing speech playback on the robot speaker."""
-        stopped = self._stop_sink(include_recording=False)
-        return ToolResult(data={"stopped": stopped})
+        return ToolResult(data={"stopped": self._sink.stop(include_recording=False)})
 
     @tool(
         readonly=False,
@@ -232,7 +314,7 @@ class VoiceToolProvider(BaseToolProvider):
             raise ToolCancelled("listening interrupted")
 
         unregister = (
-            operation.on_cancel(lambda: self._stop_sink(include_recording=True))
+            operation.on_cancel(lambda: self._sink.stop(include_recording=True))
             if operation is not None
             else (lambda: None)
         )

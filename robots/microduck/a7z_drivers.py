@@ -12,28 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pluggable Radxa Cubie A7Z hardware drivers for MicroDuck motion and camera capture.
-
-The A7Z edge node owns only real-time locomotion forwarding and raw camera
-frame capture; image processing and high-level planning live on the RPent host.
-"""
+"""Pluggable Radxa Cubie A7Z hardware drivers for MicroDuck motion and camera capture."""
 
 from __future__ import annotations
 
 import json
-import math
 import socket
 import threading
 import time
 from typing import Any, Protocol
 
 import numpy as np
-
-from robots.microduck.contracts import (
-    validate_gesture,
-    validate_head_command,
-    validate_walk_command,
-)
 
 
 class MicroDuckMotionDriver(Protocol):
@@ -96,24 +85,17 @@ class MicroDuckVisionDriver(Protocol):
         ...
 
 
-class MockMotionDriver:
-    """Kinematic dead-reckoning mock controller for offline macOS runs and tests."""
+class StubMotionDriver:
+    """Minimal no-op motion stub for ``--mock`` offline and staged voice runs."""
 
     name = "mock"
 
-    def __init__(self, *, step_sleep_s: float = 0.0) -> None:
-        self._step_sleep_s = max(0.0, float(step_sleep_s))
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._x_m = 0.0
-        self._y_m = 0.0
-        self._yaw_rad = 0.0
-        self._head_pitch_deg = 0.0
-        self._head_yaw_deg = 0.0
-        self._head_roll_deg = 0.0
+        self._head_pose = {"pitch": 0.0, "yaw": 0.0, "roll": 0.0}
         self._posture = "standing"
         self._last_gesture = "stand"
         self._steps = 0
-        self._stopped_early = False
 
     def walk(
         self,
@@ -124,32 +106,14 @@ class MockMotionDriver:
         *,
         stop_event: threading.Event,
     ) -> dict[str, Any]:
-        vx, vy, vyaw, duration_s = validate_walk_command(vx, vy, vyaw, duration_s)
-        ticks = max(1, int(round(duration_s * 10)))
-        dt = duration_s / ticks
-        executed_s = 0.0
-        stopped = False
-        for _ in range(ticks):
-            if stop_event.is_set():
-                stopped = True
-                break
-            if self._step_sleep_s > 0:
-                time.sleep(self._step_sleep_s)
-            with self._lock:
-                cos_y = math.cos(self._yaw_rad)
-                sin_y = math.sin(self._yaw_rad)
-                self._x_m += (vx * cos_y - vy * sin_y) * dt
-                self._y_m += (vx * sin_y + vy * cos_y) * dt
-                self._yaw_rad += vyaw * dt
-                self._posture = "standing"
-                self._steps += 1
-            executed_s += dt
+        del vx, vy, vyaw
         with self._lock:
-            self._stopped_early = stopped
+            self._posture = "standing"
+            self._steps += 1
             state = self._state_unlocked()
         return {
-            "executed_s": round(executed_s, 3),
-            "stopped_early": stopped,
+            "executed_s": 0.0 if stop_event.is_set() else round(duration_s, 3),
+            "stopped_early": stop_event.is_set(),
             "state": state,
         }
 
@@ -160,49 +124,29 @@ class MockMotionDriver:
         roll_deg: float,
         duration_s: float,
     ) -> dict[str, Any]:
-        pitch_deg, yaw_deg, roll_deg, duration_s = validate_head_command(
-            pitch_deg, yaw_deg, roll_deg, duration_s
-        )
         with self._lock:
-            self._head_pitch_deg = pitch_deg
-            self._head_yaw_deg = yaw_deg
-            self._head_roll_deg = roll_deg
+            self._head_pose = {"pitch": pitch_deg, "yaw": yaw_deg, "roll": roll_deg}
             self._steps += 1
             state = self._state_unlocked()
         return {"duration_s": duration_s, "state": state}
 
     def perform_gesture(self, gesture: str) -> dict[str, Any]:
-        name = validate_gesture(gesture)
         with self._lock:
-            self._last_gesture = name
-            self._posture = "resting" if name == "rest" else "standing"
-            if name == "curious":
-                self._head_roll_deg = 15.0
-            elif name == "stand":
-                self._head_pitch_deg = 0.0
-                self._head_yaw_deg = 0.0
-                self._head_roll_deg = 0.0
+            self._last_gesture = gesture
+            self._posture = "resting" if gesture == "rest" else "standing"
             self._steps += 1
             state = self._state_unlocked()
-        return {"gesture": name, "state": state}
+        return {"gesture": gesture, "state": state}
 
     def emergency_stop(self) -> None:
-        with self._lock:
-            self._stopped_early = True
+        return None
 
     def _state_unlocked(self) -> dict[str, Any]:
         return {
-            "position_xy_m": [round(self._x_m, 4), round(self._y_m, 4)],
-            "heading_deg": round(math.degrees(self._yaw_rad), 2),
-            "head_pose_deg": {
-                "pitch": round(self._head_pitch_deg, 2),
-                "yaw": round(self._head_yaw_deg, 2),
-                "roll": round(self._head_roll_deg, 2),
-            },
+            "head_pose_deg": dict(self._head_pose),
             "posture": self._posture,
             "last_gesture": self._last_gesture,
             "steps": self._steps,
-            "battery_pct": 92,
             "walking": False,
         }
 
@@ -217,8 +161,7 @@ class MockMotionDriver:
 class UdpJsonMotionDriver:
     """Send bounded JSON/UDP commands to the on-board 50 Hz MicroDuck policy daemon.
 
-    Designed for Radxa Cubie A7Z so RPent never blocks the real-time servo loop:
-    publishes velocity commands at ``command_hz`` during ``walk`` and always
+    Publishes velocity commands at ``command_hz`` during ``walk`` and always
     emits a zero-velocity deadman packet when ``duration_s`` expires or
     ``emergency_stop`` triggers.
     """
@@ -242,8 +185,9 @@ class UdpJsonMotionDriver:
         self._steps = 0
 
     def _send(self, payload: dict[str, Any]) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self._sock.sendto(raw, self._target)
+        self._sock.sendto(
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"), self._target
+        )
 
     def walk(
         self,
@@ -254,7 +198,6 @@ class UdpJsonMotionDriver:
         *,
         stop_event: threading.Event,
     ) -> dict[str, Any]:
-        vx, vy, vyaw, duration_s = validate_walk_command(vx, vy, vyaw, duration_s)
         start = time.monotonic()
         deadline = start + duration_s
         stopped = False
@@ -284,9 +227,6 @@ class UdpJsonMotionDriver:
         roll_deg: float,
         duration_s: float,
     ) -> dict[str, Any]:
-        pitch_deg, yaw_deg, roll_deg, duration_s = validate_head_command(
-            pitch_deg, yaw_deg, roll_deg, duration_s
-        )
         self._send(
             {
                 "type": "head",
@@ -297,24 +237,19 @@ class UdpJsonMotionDriver:
             }
         )
         with self._lock:
-            self._head_pose = {
-                "pitch": pitch_deg,
-                "yaw": yaw_deg,
-                "roll": roll_deg,
-            }
+            self._head_pose = {"pitch": pitch_deg, "yaw": yaw_deg, "roll": roll_deg}
             self._steps += 1
             state = self._state_unlocked()
         return {"duration_s": duration_s, "state": state}
 
     def perform_gesture(self, gesture: str) -> dict[str, Any]:
-        name = validate_gesture(gesture)
-        self._send({"type": "gesture", "name": name})
+        self._send({"type": "gesture", "name": gesture})
         with self._lock:
-            self._last_gesture = name
-            self._posture = "resting" if name == "rest" else "standing"
+            self._last_gesture = gesture
+            self._posture = "resting" if gesture == "rest" else "standing"
             self._steps += 1
             state = self._state_unlocked()
-        return {"gesture": name, "state": state}
+        return {"gesture": gesture, "state": state}
 
     def emergency_stop(self) -> None:
         self._send({"type": "stop", "vx": 0.0, "vy": 0.0, "vyaw": 0.0})
@@ -339,8 +274,8 @@ class UdpJsonMotionDriver:
             self._sock.close()
 
 
-class MockVisionDriver:
-    """Synthetic camera capture reflecting head yaw/pitch so offline tests see motion."""
+class StubVisionDriver:
+    """Minimal blank-frame vision stub for ``--mock`` offline and staged voice runs."""
 
     name = "mock"
 
@@ -349,19 +284,8 @@ class MockVisionDriver:
         self.height = int(height)
 
     def capture_rgb(self, state: dict[str, Any]) -> np.ndarray:
-        frame = np.full((self.height, self.width, 3), (220, 232, 242), dtype=np.uint8)
-        horizon = self.height // 2
-        head = state.get("head_pose_deg", {})
-        pitch = float(head.get("pitch", 0.0))
-        yaw = float(head.get("yaw", 0.0))
-        horizon = int(np.clip(horizon + pitch * 2.0, 20, self.height - 20))
-        frame[horizon:, :, :] = (165, 148, 128)  # desk/floor surface
-
-        # Draw a red beacon whose screen position shifts with head yaw/pitch.
-        cx = int(np.clip(self.width // 2 - yaw * 2.2, 24, self.width - 24))
-        cy = int(np.clip(horizon - 18, 24, self.height - 24))
-        frame[cy - 16 : cy + 16, cx - 16 : cx + 16, :] = (210, 48, 48)
-        return frame
+        del state
+        return np.full((self.height, self.width, 3), 180, dtype=np.uint8)
 
     def close(self) -> None:
         return None
@@ -395,8 +319,9 @@ class OpenCvCameraDriver:
             ok, bgr = self._cap.read()
         if not ok or bgr is None:
             raise RuntimeError("MicroDuck camera capture returned an empty frame")
-        rgb = self._cv2.cvtColor(bgr, self._cv2.COLOR_BGR2RGB)
-        return np.ascontiguousarray(rgb, dtype=np.uint8)
+        return np.ascontiguousarray(
+            self._cv2.cvtColor(bgr, self._cv2.COLOR_BGR2RGB), dtype=np.uint8
+        )
 
     def close(self) -> None:
         with self._lock:

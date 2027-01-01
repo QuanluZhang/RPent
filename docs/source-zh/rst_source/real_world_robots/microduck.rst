@@ -1,7 +1,7 @@
 MicroDuck
 =========
 
-通过分布式架构用 RPent 驱动 **MicroDuck** 双足机器人：底层动作模型、原始相机采集与流式音频端运行在 **Radxa Cubie A7Z** 上；RPent 主控、图像处理与可选语音服务运行在 **Linux（x86_64）** 或 **macOS** 上位机上，由 Claude Opus、GPT 等大模型规划器端到端驱动任务。
+通过分布式架构用 RPent 驱动 **MicroDuck** 双足机器人：底层动作模型、原始相机采集与流式音频端运行在 **Radxa Cubie A7Z** 上；RPent 主控与可选语音服务运行在 **Linux（x86_64）** 或 **macOS** 上位机上，由 Claude Opus、GPT 等大模型规划器端到端驱动任务。
 
 概览
 ----
@@ -55,7 +55,7 @@ MicroDuck
    * - 项目
      - 说明
    * - 观测
-     - ``view_env_state`` 与 ``observe`` 返回头部 RGB 相机画面、机身姿态、头部角度与遥测状态。``inspect_region`` 在 RPent 上位机完成局部裁剪放大与网格辅助，不占用 A7Z 算力。
+     - ``view_env_state`` 与 ``observe`` 返回头部 RGB 相机画面、机身姿态、头部角度与遥测状态。
    * - 动作
      - ``walk`` 发送有界速度指令并在时长结束后自动归零停步，``set_head`` 调整头部朝向，``perform_gesture`` 执行预设表情动作，``stop_motion`` 立即急停。配置 TTS 后，``speak``、``stop_speaking`` 与 ``listen`` 在不阻塞移动、不额外抓拍的前提下向 A7Z 扬声器流式播报并从麦克风拾音。
    * - 奖励与成功判定
@@ -147,7 +147,7 @@ MicroDuck
 离线联调与分阶段真机语音测试
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-在未连接 A7Z 硬件时，加上 ``--mock`` 与 ``--local-audio`` 即可在上位机完整验证 RPent、图像处理与流式 TTS 链路：
+在未连接 A7Z 硬件时，加上 ``--mock`` 与 ``--local-audio`` 即可在上位机完整验证 RPent 与流式 TTS 链路：
 
 .. code-block:: bash
 

@@ -1,7 +1,7 @@
 MicroDuck
 =========
 
-Run end-to-end physical tasks on the bipedal **MicroDuck** robot using a split architecture: MicroDuck's locomotion controller, raw camera capture, and streaming audio server run on **Radxa Cubie A7Z**, while RPent, image inspection, and optional voice synthesis/recognition run on a **Linux (x86_64)** or **macOS** host with Claude Opus or GPT planners.
+Run end-to-end physical tasks on the bipedal **MicroDuck** robot using a split architecture: MicroDuck's locomotion controller, raw camera capture, and streaming audio server run on **Radxa Cubie A7Z**, while RPent and optional voice synthesis/recognition run on a **Linux (x86_64)** or **macOS** host with Claude Opus or GPT planners.
 
 Overview
 --------
@@ -55,7 +55,7 @@ The table separates what the planner observes, which tools drive MicroDuck, and 
    * - Item
      - Description
    * - Observation
-     - ``view_env_state`` and ``observe`` return the head RGB camera frame together with posture, head angles, and telemetry. ``inspect_region`` runs image cropping and zooming on the RPent host without loading A7Z.
+     - ``view_env_state`` and ``observe`` return the head RGB camera frame together with posture, head angles, and telemetry.
    * - Action
      - ``walk`` executes bounded velocity commands with automatic zero-velocity stop, ``set_head`` aims the head camera, ``perform_gesture`` triggers postures, and ``stop_motion`` halts locomotion immediately. When TTS is configured, ``speak``, ``stop_speaking``, and ``listen`` stream voice to and from the A7Z speaker and microphone without blocking motion.
    * - Reward / success
@@ -147,7 +147,7 @@ Common options:
 Offline Dry Run and Staged Voice Testing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To test the full RPent + image inspection + streaming TTS loop without A7Z hardware, pass ``--mock`` and ``--local-audio``:
+To test the full RPent + streaming TTS loop without A7Z hardware, pass ``--mock`` and ``--local-audio``:
 
 .. code-block:: bash
 

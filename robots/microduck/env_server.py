@@ -26,14 +26,14 @@ import numpy as np
 from components.tools.voice.audio_server import (
     AlsaAudioBackend,
     HttpAudioServer,
-    MockAudioBackend,
+    NullAudioBackend,
 )
 from robots.microduck.a7z_drivers import (
     MicroDuckMotionDriver,
     MicroDuckVisionDriver,
-    MockMotionDriver,
-    MockVisionDriver,
     OpenCvCameraDriver,
+    StubMotionDriver,
+    StubVisionDriver,
     UdpJsonMotionDriver,
 )
 from robots.microduck.contracts import (
@@ -255,12 +255,12 @@ def main(argv: list[str] | None = None) -> None:
     """Start the MicroDuck edge RPC server and paired streaming audio server."""
     args = _build_parser().parse_args(argv)
     motion: MicroDuckMotionDriver = (
-        MockMotionDriver()
+        StubMotionDriver()
         if args.motion_backend == "mock"
         else UdpJsonMotionDriver(host=args.policy_udp_host, port=args.policy_udp_port)
     )
     vision: MicroDuckVisionDriver = (
-        MockVisionDriver(width=args.width, height=args.height)
+        StubVisionDriver(width=args.width, height=args.height)
         if args.camera_backend == "mock"
         else OpenCvCameraDriver(
             device_index=args.camera_device, width=args.width, height=args.height
@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> None:
     audio_server: HttpAudioServer | None = None
     if not args.no_audio_server:
         audio_backend = (
-            MockAudioBackend()
+            NullAudioBackend()
             if args.audio_backend == "mock"
             else AlsaAudioBackend(
                 playback_device=args.alsa_playback_device,

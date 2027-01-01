@@ -71,8 +71,8 @@ class AudioSink(Protocol):
         """Play streamed audio bytes on the target speaker."""
         ...
 
-    def stop(self) -> bool:
-        """Interrupt active playback immediately; return whether anything stopped."""
+    def stop(self, *, include_recording: bool = False) -> bool:
+        """Interrupt active playback (and optionally recording) immediately."""
         ...
 
     def listen(self, duration_s: float = 5.0) -> RecordingResult:

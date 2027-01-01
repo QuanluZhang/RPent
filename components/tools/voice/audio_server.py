@@ -16,20 +16,12 @@
 
 Uses only the Python standard library so it can run standalone on low-power
 robot SBCs (e.g. Radxa Cubie A7Z, Raspberry Pi, Jetson) without installing
-full RPent or disturbing real-time locomotion control loops:
-  - ``GET /healthz``: status, speaking/listening flags, and resolved devices
-  - ``POST /audio/play?format=wav|pcm&interrupt=0|1``: streams incoming chunks
-    into ``aplay`` (or a pluggable backend) with per-utterance cancellation
-  - ``POST /audio/stop``: interrupts active playback and microphone recording
-  - ``POST /audio/listen?duration_s=<float>``: acquires the half-duplex audio
-    lock, honors the speaker echo guard (plus optional ready chime), and
-    records WAV audio via ``arecord`` (or a pluggable backend)
+full RPent or disturbing real-time locomotion control loops.
 """
 
 from __future__ import annotations
 
 import argparse
-import inspect
 import io
 import json
 import logging
@@ -65,14 +57,13 @@ _ALSA_CARD_LINE_RE = re.compile(
 
 
 def parse_alsa_usb_device(list_output: str) -> str | None:
-    """Return a stable ``plughw:CARD=<id>,DEV=<n>`` string for the first USB audio card."""
+    """Return ``plughw:CARD=<id>,DEV=<n>`` for the first USB audio card."""
     for raw_line in list_output.splitlines():
         match = _ALSA_CARD_LINE_RE.match(raw_line.strip())
         if not match:
             continue
         _card_num, card_id, card_label, dev_num, dev_desc = match.groups()
-        combined = f"{card_id} {card_label} {dev_desc}".lower()
-        if "usb" in combined:
+        if "usb" in f"{card_id} {card_label} {dev_desc}".lower():
             return f"plughw:CARD={card_id},DEV={dev_num}"
     return None
 
@@ -83,63 +74,34 @@ def discover_alsa_device(kind: Literal["playback", "capture"]) -> str | None:
     if binary is None:
         return None
     try:
-        result = subprocess.run(
-            [binary, "-l"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
+        res = subprocess.run(
+            [binary, "-l"], capture_output=True, text=True, timeout=5.0, check=False
         )
     except OSError:
         return None
-    if result.returncode != 0:
-        return None
-    return parse_alsa_usb_device(result.stdout)
+    return parse_alsa_usb_device(res.stdout) if res.returncode == 0 else None
 
 
-def _silent_wav(duration_s: float, sample_rate: int = 16000) -> bytes:
-    """Generate deterministic silent 16-bit mono PCM WAV bytes for mock/offline runs."""
-    frames = max(1, int(round(duration_s * sample_rate)))
+def _pcm16_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(sample_rate)
-        wav.writeframes(b"\x00\x00" * frames)
+        wav.writeframes(pcm)
     return buf.getvalue()
 
 
-def _listen_cue_wav(
-    *,
-    frequency_hz: float = 880.0,
-    duration_s: float = 0.08,
-    sample_rate: int = 16000,
-    amplitude: float = 0.25,
-) -> bytes:
-    """Generate a short soft chime WAV indicating the microphone is about to open."""
-    frames = max(1, int(round(duration_s * sample_rate)))
+def _listen_cue_wav(sample_rate: int = 16000) -> bytes:
+    """Generate a soft 80 ms 880 Hz chime WAV played right before opening the mic."""
+    frames = max(1, int(round(0.08 * sample_rate)))
     fade = max(1, int(round(0.01 * sample_rate)))
-    samples = bytearray()
+    pcm = bytearray()
     for i in range(frames):
-        env = 1.0
-        if i < fade:
-            env = i / fade
-        elif i >= frames - fade:
-            env = (frames - 1 - i) / fade
-        value = int(
-            32767
-            * amplitude
-            * env
-            * math.sin(2.0 * math.pi * frequency_hz * (i / sample_rate))
-        )
-        samples.extend(struct.pack("<h", max(-32768, min(32767, value))))
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(sample_rate)
-        wav.writeframes(bytes(samples))
-    return buf.getvalue()
+        env = min(1.0, i / fade, (frames - 1 - i) / fade)
+        val = int(8192 * env * math.sin(2.0 * math.pi * 880.0 * (i / sample_rate)))
+        pcm.extend(struct.pack("<h", max(-32768, min(32767, val))))
+    return _pcm16_wav(bytes(pcm), sample_rate=sample_rate)
 
 
 class AudioServerBackend(Protocol):
@@ -161,24 +123,25 @@ class AudioServerBackend(Protocol):
         """Terminate active playback immediately; return whether anything stopped."""
         ...
 
-    def record_wav(self, duration_s: float, sample_rate: int = 16000) -> bytes:
+    def stop_recording(self) -> bool:
+        """Terminate active recording immediately; return whether anything stopped."""
+        ...
+
+    def record_wav(
+        self,
+        duration_s: float,
+        sample_rate: int = 16000,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> bytes:
         """Record ``duration_s`` seconds of mono 16-bit WAV audio."""
         ...
 
 
-class MockAudioBackend:
-    """In-memory audio backend for host development and offline unit tests."""
+class NullAudioBackend:
+    """Minimal no-op audio backend for ``--mock`` offline dry runs."""
 
     name = "mock"
-
-    def __init__(self, *, canned_wav: bytes | None = None) -> None:
-        self.played_utterances: list[bytes] = []
-        self.chunk_counts: list[int] = []
-        self.stop_count = 0
-        self._canned_wav = canned_wav
-        self._active = False
-        self._recording = False
-        self._lock = threading.Lock()
 
     def play_stream(
         self,
@@ -188,36 +151,18 @@ class MockAudioBackend:
         stop_event: threading.Event,
     ) -> int:
         del audio_format
-        collected = bytearray()
-        count = 0
-        with self._lock:
-            self._active = True
-        try:
-            for chunk in chunks:
-                if stop_event.is_set():
-                    break
-                if chunk:
-                    collected.extend(chunk)
-                    count += 1
-        finally:
-            with self._lock:
-                self._active = False
-                self.played_utterances.append(bytes(collected))
-                self.chunk_counts.append(count)
-        return len(collected)
+        total = 0
+        for chunk in chunks:
+            if stop_event.is_set():
+                break
+            total += len(chunk)
+        return total
 
     def stop_playback(self) -> bool:
-        with self._lock:
-            self.stop_count += 1
-            was_active = self._active
-            self._active = False
-            return was_active
+        return False
 
     def stop_recording(self) -> bool:
-        with self._lock:
-            was_recording = self._recording
-            self._recording = False
-            return was_recording
+        return False
 
     def record_wav(
         self,
@@ -226,17 +171,10 @@ class MockAudioBackend:
         *,
         stop_event: threading.Event | None = None,
     ) -> bytes:
-        with self._lock:
-            self._recording = True
-        try:
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError("recording interrupted")
-            if self._canned_wav is not None:
-                return self._canned_wav
-            return _silent_wav(min(duration_s, 0.25), sample_rate=sample_rate)
-        finally:
-            with self._lock:
-                self._recording = False
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("recording interrupted")
+        frames = max(1, int(round(min(duration_s, 0.25) * sample_rate)))
+        return _pcm16_wav(b"\x00\x00" * frames, sample_rate=sample_rate)
 
 
 class AlsaAudioBackend:
@@ -279,11 +217,36 @@ class AlsaAudioBackend:
         """Resolved ALSA capture device string, or ``None`` for system default."""
         return self._capture_device
 
-    def _aplay_cmd(self, audio_format: str) -> list[str]:
-        aplay = shutil.which("aplay")
-        if aplay is None:
-            raise RuntimeError("aplay not found on PATH; install alsa-utils")
-        cmd = [aplay, "-q"]
+    @staticmethod
+    def _require_bin(name: str) -> str:
+        path = shutil.which(name)
+        if path is None:
+            raise RuntimeError(f"{name} not found on PATH; install alsa-utils")
+        return path
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen[bytes] | None) -> bool:
+        if proc is None or proc.poll() is not None:
+            return False
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return True
+
+    def play_stream(
+        self,
+        chunks: Iterable[bytes],
+        *,
+        audio_format: str,
+        stop_event: threading.Event,
+    ) -> int:
+        if audio_format not in ("wav", "pcm"):
+            raise ValueError(
+                f"ALSA backend supports 'wav' or 'pcm', got {audio_format!r}"
+            )
+        cmd = [self._require_bin("aplay"), "-q"]
         if self._playback_device:
             cmd.extend(["-D", self._playback_device])
         if audio_format == "pcm":
@@ -301,21 +264,8 @@ class AlsaAudioBackend:
             )
         else:
             cmd.extend(["-t", "wav"])
-        return cmd
-
-    def play_stream(
-        self,
-        chunks: Iterable[bytes],
-        *,
-        audio_format: str,
-        stop_event: threading.Event,
-    ) -> int:
-        if audio_format not in ("wav", "pcm"):
-            raise ValueError(
-                f"ALSA streaming backend supports 'wav' or 'pcm', got {audio_format!r}"
-            )
         proc = subprocess.Popen(
-            self._aplay_cmd(audio_format),
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -341,14 +291,14 @@ class AlsaAudioBackend:
             except OSError:
                 pass
             if stop_event.is_set():
-                self._terminate_proc(proc)
+                self._terminate(proc)
             else:
-                stderr_data = proc.stderr.read() if proc.stderr is not None else b""
-                returncode = proc.wait()
-                if returncode != 0 and not stop_event.is_set():
-                    detail = stderr_data.decode("utf-8", errors="replace").strip()
+                stderr = proc.stderr.read() if proc.stderr is not None else b""
+                rc = proc.wait()
+                if rc != 0 and not stop_event.is_set():
+                    detail = stderr.decode("utf-8", errors="replace").strip()
                     raise RuntimeError(
-                        f"aplay failed (exit {returncode}): {detail or 'unknown error'}"
+                        f"aplay failed (exit {rc}): {detail or 'unknown'}"
                     )
         finally:
             if proc.stderr is not None:
@@ -361,28 +311,15 @@ class AlsaAudioBackend:
                     self._proc = None
         return total
 
-    @staticmethod
-    def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> bool:
-        if proc is None or proc.poll() is not None:
-            return False
-        proc.terminate()
-        try:
-            proc.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        return True
-
     def stop_playback(self) -> bool:
         with self._lock:
-            proc = self._proc
-            self._proc = None
-        return self._terminate_proc(proc)
+            proc, self._proc = self._proc, None
+        return self._terminate(proc)
 
     def stop_recording(self) -> bool:
         with self._lock:
-            proc = self._rec_proc
-            self._rec_proc = None
-        return self._terminate_proc(proc)
+            proc, self._rec_proc = self._rec_proc, None
+        return self._terminate(proc)
 
     def record_wav(
         self,
@@ -391,12 +328,9 @@ class AlsaAudioBackend:
         *,
         stop_event: threading.Event | None = None,
     ) -> bytes:
-        arecord = shutil.which("arecord")
-        if arecord is None:
-            raise RuntimeError("arecord not found on PATH; install alsa-utils")
         seconds = max(1, int(round(duration_s)))
         cmd = [
-            arecord,
+            self._require_bin("arecord"),
             "-q",
             "-t",
             "wav",
@@ -421,7 +355,7 @@ class AlsaAudioBackend:
             self._rec_proc = proc
         try:
             if stop_event is not None and stop_event.is_set():
-                self._terminate_proc(proc)
+                self._terminate(proc)
                 raise InterruptedError("recording interrupted")
             stdout, stderr = proc.communicate(timeout=seconds + 10.0)
             if stop_event is not None and stop_event.is_set():
@@ -431,7 +365,7 @@ class AlsaAudioBackend:
                 raise RuntimeError(f"arecord failed (exit {proc.returncode}): {detail}")
             return stdout
         except subprocess.TimeoutExpired:
-            self._terminate_proc(proc)
+            self._terminate(proc)
             raise
         finally:
             with self._lock:
@@ -443,18 +377,15 @@ def _iter_request_body(
     handler: BaseHTTPRequestHandler, *, read_size: int = 8192
 ) -> Iterable[bytes]:
     """Stream HTTP/1.1 chunked or fixed-length request bodies without full buffering."""
-    transfer_encoding = handler.headers.get("Transfer-Encoding", "").lower()
-    if "chunked" in transfer_encoding:
+    if "chunked" in handler.headers.get("Transfer-Encoding", "").lower():
         while True:
             size_line = handler.rfile.readline()
             if not size_line:
                 break
             chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
             if chunk_size == 0:
-                while True:
-                    trailer = handler.rfile.readline()
-                    if not trailer or trailer in (b"\r\n", b"\n"):
-                        break
+                while handler.rfile.readline() not in (b"", b"\r\n", b"\n"):
+                    pass
                 break
             remaining = chunk_size
             while remaining > 0:
@@ -478,27 +409,12 @@ def _iter_request_body(
         yield data
 
 
-def _record_with_optional_stop(
-    backend: AudioServerBackend,
-    duration_s: float,
-    sample_rate: int,
-    stop_event: threading.Event,
-) -> bytes:
-    """Invoke ``backend.record_wav`` passing ``stop_event`` when supported."""
-    params = inspect.signature(backend.record_wav).parameters
-    if "stop_event" in params:
-        return backend.record_wav(
-            duration_s, sample_rate=sample_rate, stop_event=stop_event
-        )  # type: ignore[call-arg]
-    return backend.record_wav(duration_s, sample_rate=sample_rate)
-
-
 class HttpAudioServer:
     """Threaded HTTP audio peripheral server for robot edge SBCs.
 
-    Enforces strict half-duplex mutual exclusion between speaker playback and
-    microphone recording via ``_io_lock``, and isolates concurrent ``interrupt``
-    and ``/audio/stop`` calls with per-utterance epochs and stop events.
+    Enforces strict half-duplex exclusion between speaker playback and
+    microphone capture via ``_io_lock``, and isolates concurrent interrupts
+    with per-utterance epochs and stop events.
     """
 
     def __init__(
@@ -511,7 +427,7 @@ class HttpAudioServer:
         sample_rate: int = 16000,
         listen_cue: bool = False,
     ) -> None:
-        self.backend: AudioServerBackend = backend or MockAudioBackend()
+        self.backend: AudioServerBackend = backend or NullAudioBackend()
         self.echo_guard_s = max(0.0, float(echo_guard_s))
         self.sample_rate = int(sample_rate)
         self.listen_cue = bool(listen_cue)
@@ -542,7 +458,7 @@ class HttpAudioServer:
         """Return whether the microphone is currently recording."""
         return self._listening.is_set()
 
-    def _stop_active_playback_unlocked(self) -> int:
+    def _bump_play_epoch_unlocked(self) -> int:
         self._play_epoch += 1
         if self._active_play_stop is not None:
             self._active_play_stop.set()
@@ -552,40 +468,93 @@ class HttpAudioServer:
         """Interrupt active playback (and optionally active recording) immediately."""
         with self._state_lock:
             listen_active = self._active_listen_stop is not None
-            self._stop_active_playback_unlocked()
+            self._bump_play_epoch_unlocked()
             if include_recording and self._active_listen_stop is not None:
                 self._active_listen_stop.set()
-        stopped = False
-        if include_recording or not listen_active:
-            stopped = bool(self.backend.stop_playback())
+        stopped = (
+            bool(self.backend.stop_playback())
+            if (include_recording or not listen_active)
+            else False
+        )
         if include_recording:
-            stop_rec = getattr(self.backend, "stop_recording", None)
-            if callable(stop_rec):
-                stopped = bool(stop_rec()) or stopped
+            stopped = bool(self.backend.stop_recording()) or stopped
         return stopped
 
     def _wait_echo_guard_locked(self) -> None:
-        """Honor the post-playback echo guard while holding ``_io_lock``."""
         if self.echo_guard_s > 0 and self._last_spoke_ended > 0:
-            remaining = self.echo_guard_s - (time.monotonic() - self._last_spoke_ended)
-            if remaining > 0:
-                time.sleep(remaining)
+            rem = self.echo_guard_s - (time.monotonic() - self._last_spoke_ended)
+            if rem > 0:
+                time.sleep(rem)
 
-    def _play_listen_cue_locked(self, listen_stop: threading.Event) -> None:
-        if not self.listen_cue or listen_stop.is_set():
-            return
-        self._speaking.set()
-        try:
-            self.backend.play_stream(
-                [self._cue_wav],
-                audio_format="wav",
-                stop_event=listen_stop,
+    def _handle_play(
+        self,
+        handler: BaseHTTPRequestHandler,
+        *,
+        audio_format: str,
+        interrupt: bool,
+    ) -> tuple[int, bool]:
+        with self._state_lock:
+            listen_active = self._active_listen_stop is not None
+            my_epoch = (
+                self._bump_play_epoch_unlocked() if interrupt else self._play_epoch
             )
-        finally:
-            self._speaking.clear()
-            self._last_spoke_ended = time.monotonic()
-        if self.echo_guard_s > 0 and not listen_stop.is_set():
-            time.sleep(self.echo_guard_s)
+        if interrupt and not listen_active:
+            self.backend.stop_playback()
+
+        superseded = False
+        total = 0
+        interrupted_self = False
+        with self._io_lock:
+            with self._state_lock:
+                if self._play_epoch != my_epoch:
+                    superseded = True
+                else:
+                    my_stop = threading.Event()
+                    self._active_play_stop = my_stop
+                    self._speaking.set()
+            if not superseded:
+                try:
+                    total = self.backend.play_stream(
+                        _iter_request_body(handler),
+                        audio_format=audio_format,
+                        stop_event=my_stop,
+                    )
+                    interrupted_self = my_stop.is_set()
+                finally:
+                    with self._state_lock:
+                        if self._active_play_stop is my_stop:
+                            self._active_play_stop = None
+                        self._speaking.clear()
+                        self._last_spoke_ended = time.monotonic()
+        return total, (superseded or interrupted_self)
+
+    def _handle_listen(self, duration_s: float) -> bytes:
+        with self._io_lock:
+            self._wait_echo_guard_locked()
+            listen_stop = threading.Event()
+            with self._state_lock:
+                self._active_listen_stop = listen_stop
+                self._listening.set()
+            try:
+                if self.listen_cue and not listen_stop.is_set():
+                    self._speaking.set()
+                    try:
+                        self.backend.play_stream(
+                            [self._cue_wav], audio_format="wav", stop_event=listen_stop
+                        )
+                    finally:
+                        self._speaking.clear()
+                        self._last_spoke_ended = time.monotonic()
+                    if self.echo_guard_s > 0 and not listen_stop.is_set():
+                        time.sleep(self.echo_guard_s)
+                return self.backend.record_wav(
+                    duration_s, sample_rate=self.sample_rate, stop_event=listen_stop
+                )
+            finally:
+                with self._state_lock:
+                    if self._active_listen_stop is listen_stop:
+                        self._active_listen_stop = None
+                    self._listening.clear()
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         server = self
@@ -605,98 +574,53 @@ class HttpAudioServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
-                parsed = urlparse(self.path)
-                if parsed.path == "/healthz":
-                    payload: dict[str, Any] = {
-                        "ok": True,
-                        "speaking": server.is_speaking(),
-                        "listening": server.is_listening(),
-                        "backend": server.backend.name,
-                        "sample_rate": server.sample_rate,
-                    }
-                    if isinstance(server.backend, AlsaAudioBackend):
-                        payload["playback_device"] = server.backend.playback_device
-                        payload["capture_device"] = server.backend.capture_device
-                    self._send_json(HTTPStatus.OK, payload)
+                if urlparse(self.path).path != "/healthz":
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "speaking": server.is_speaking(),
+                    "listening": server.is_listening(),
+                    "backend": server.backend.name,
+                    "sample_rate": server.sample_rate,
+                }
+                if isinstance(server.backend, AlsaAudioBackend):
+                    payload["playback_device"] = server.backend.playback_device
+                    payload["capture_device"] = server.backend.capture_device
+                self._send_json(HTTPStatus.OK, payload)
 
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
                 params = parse_qs(parsed.query)
                 if parsed.path == "/audio/stop":
-                    include_recording = params.get("include_recording", ["0"])[0] in (
+                    inc = params.get("include_recording", ["0"])[0] in (
                         "1",
                         "true",
                         "yes",
                     )
-                    stopped = server.stop_playback(include_recording=include_recording)
+                    stopped = server.stop_playback(include_recording=inc)
                     self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
                     return
 
                 if parsed.path == "/audio/play":
-                    audio_format = params.get("format", ["wav"])[0]
+                    fmt = params.get("format", ["wav"])[0]
                     interrupt = params.get("interrupt", ["0"])[0] in (
                         "1",
                         "true",
                         "yes",
                     )
-                    with server._state_lock:
-                        listen_active = server._active_listen_stop is not None
-                        if interrupt:
-                            my_epoch = server._stop_active_playback_unlocked()
-                        else:
-                            my_epoch = server._play_epoch
-                    if interrupt and not listen_active:
-                        server.backend.stop_playback()
-
-                    superseded = False
-                    total = 0
-                    interrupted_self = False
                     try:
-                        with server._io_lock:
-                            with server._state_lock:
-                                if server._play_epoch != my_epoch:
-                                    superseded = True
-                                else:
-                                    my_stop = threading.Event()
-                                    server._active_play_stop = my_stop
-                                    server._speaking.set()
-                            if not superseded:
-                                try:
-                                    total = server.backend.play_stream(
-                                        _iter_request_body(self),
-                                        audio_format=audio_format,
-                                        stop_event=my_stop,
-                                    )
-                                    interrupted_self = my_stop.is_set()
-                                finally:
-                                    with server._state_lock:
-                                        if server._active_play_stop is my_stop:
-                                            server._active_play_stop = None
-                                        server._speaking.clear()
-                                        server._last_spoke_ended = time.monotonic()
-                        if superseded:
-                            # Close connection without draining a potentially stalled superseded stream.
-                            self.close_connection = True
-                            self._send_json(
-                                HTTPStatus.OK,
-                                {
-                                    "ok": True,
-                                    "bytes_played": 0,
-                                    "interrupted": True,
-                                    "backend": server.backend.name,
-                                },
-                            )
-                            return
-                        if interrupted_self:
+                        total, interrupted = server._handle_play(
+                            self, audio_format=fmt, interrupt=interrupt
+                        )
+                        if interrupted:
                             self.close_connection = True
                         self._send_json(
                             HTTPStatus.OK,
                             {
                                 "ok": True,
                                 "bytes_played": total,
-                                "interrupted": interrupted_self,
+                                "interrupted": interrupted,
                                 "backend": server.backend.name,
                             },
                         )
@@ -707,34 +631,15 @@ class HttpAudioServer:
                     return
 
                 if parsed.path == "/audio/listen":
-                    raw_dur = params.get("duration_s", ["4.0"])[0]
                     try:
-                        duration_s = float(raw_dur)
+                        duration_s = float(params.get("duration_s", ["4.0"])[0])
                         if duration_s <= 0 or duration_s > 30.0:
                             raise ValueError("duration_s must be in (0, 30]")
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                         return
                     try:
-                        with server._io_lock:
-                            server._wait_echo_guard_locked()
-                            listen_stop = threading.Event()
-                            with server._state_lock:
-                                server._active_listen_stop = listen_stop
-                                server._listening.set()
-                            try:
-                                server._play_listen_cue_locked(listen_stop)
-                                wav_bytes = _record_with_optional_stop(
-                                    server.backend,
-                                    duration_s,
-                                    server.sample_rate,
-                                    listen_stop,
-                                )
-                            finally:
-                                with server._state_lock:
-                                    if server._active_listen_stop is listen_stop:
-                                        server._active_listen_stop = None
-                                    server._listening.clear()
+                        wav_bytes = server._handle_listen(duration_s)
                         self.send_response(HTTPStatus.OK)
                         self.send_header("Content-Type", "audio/wav")
                         self.send_header("Content-Length", str(len(wav_bytes)))
@@ -743,8 +648,7 @@ class HttpAudioServer:
                         self.wfile.write(wav_bytes)
                     except InterruptedError:
                         self._send_json(
-                            HTTPStatus.CONFLICT,
-                            {"error": "recording interrupted"},
+                            HTTPStatus.CONFLICT, {"error": "recording interrupted"}
                         )
                     except Exception as exc:
                         self._send_json(
@@ -781,7 +685,8 @@ class HttpAudioServer:
             self._thread = None
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def main(argv: list[str] | None = None) -> None:
+    """Start the standalone edge HTTP audio server."""
     parser = argparse.ArgumentParser(
         description="Run standalone robot edge streaming speaker and microphone HTTP server."
     )
@@ -798,14 +703,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Play a short chime right before opening the microphone on /audio/listen.",
     )
-    return parser
-
-
-def main(argv: list[str] | None = None) -> None:
-    """Start the standalone edge HTTP audio server."""
-    args = _build_parser().parse_args(argv)
+    args = parser.parse_args(argv)
     backend: AudioServerBackend = (
-        MockAudioBackend()
+        NullAudioBackend()
         if args.backend == "mock"
         else AlsaAudioBackend(
             playback_device=args.alsa_playback_device,

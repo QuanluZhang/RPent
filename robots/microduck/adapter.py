@@ -34,11 +34,7 @@ from robots.microduck.contracts import (
     VY_BOUNDS_MPS,
     VYAW_BOUNDS_RADPS,
     WALK_DURATION_BOUNDS_S,
-    validate_gesture,
-    validate_head_command,
-    validate_walk_command,
 )
-from robots.microduck.vision import MicroDuckVisionProvider
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState
 from rpent.tools import (
@@ -67,38 +63,28 @@ GestureName = Literal[
 
 
 class MicroDuckAdapter:
-    """Adapter bridging :class:`MicroDuckEnvClient` to RPent's observation contract."""
+    """Observation source bridging :class:`MicroDuckEnvClient` to RPent snapshots."""
 
-    def __init__(
-        self,
-        *,
-        env: Any,
-        instruction: str = "",
-        check_cancelled: Callable[[], None] = lambda: None,
-    ) -> None:
+    def __init__(self, *, env: Any, instruction: str = "") -> None:
         self.env = env
         self.instruction = instruction
-        self.check_cancelled = check_cancelled
         self._world_frame_id = f"microduck_body/{uuid4().hex[:12]}"
-
-    def bind_cancel(self, check_cancelled: Callable[[], None]) -> None:
-        """Bind toolkit cancellation after toolkit construction."""
-        self.check_cancelled = check_cancelled
 
     def capture(self) -> RobotSnapshot:
         """Fetch telemetry and raw head camera RGB from A7Z into a host snapshot."""
         obs = self.env.observe()
-        frames: dict[str, CalibratedFrame] = {}
-        for camera_name, rgb in obs["frames"].items():
-            frames[camera_name] = CalibratedFrame(
-                camera_name,
+        frames = {
+            name: CalibratedFrame(
+                name,
                 step=0,
                 world_frame_id=self._world_frame_id,
                 rgb=np.asarray(rgb, dtype=np.uint8),
-                role="head" if camera_name == "head" else camera_name,
-                is_primary=camera_name == "head",
+                role="head" if name == "head" else name,
+                is_primary=name == "head",
                 require_3d=False,
             )
+            for name, rgb in obs["frames"].items()
+        }
         proprio = dict(obs.get("state", {}))
         if self.instruction:
             proprio.setdefault("instruction", self.instruction)
@@ -111,51 +97,18 @@ class MicroDuckAdapter:
             success=False,
         )
 
-    def walk(
-        self, vx: float, vy: float, vyaw: float, duration_s: float
-    ) -> dict[str, Any]:
-        self.check_cancelled()
-        vx, vy, vyaw, duration_s = validate_walk_command(vx, vy, vyaw, duration_s)
-        return self.env.walk(vx=vx, vy=vy, vyaw=vyaw, duration_s=duration_s)
-
-    def set_head(
-        self,
-        pitch_deg: float,
-        yaw_deg: float,
-        roll_deg: float,
-        duration_s: float,
-    ) -> dict[str, Any]:
-        self.check_cancelled()
-        pitch_deg, yaw_deg, roll_deg, duration_s = validate_head_command(
-            pitch_deg, yaw_deg, roll_deg, duration_s
-        )
-        return self.env.set_head(
-            pitch_deg=pitch_deg,
-            yaw_deg=yaw_deg,
-            roll_deg=roll_deg,
-            duration_s=duration_s,
-        )
-
-    def perform_gesture(self, gesture: str) -> dict[str, Any]:
-        self.check_cancelled()
-        name = validate_gesture(gesture)
-        return self.env.perform_gesture(name)
-
-    def request_stop(self) -> dict[str, Any]:
-        return self.env.request_stop()
-
 
 class MicroDuckMotionProvider(BaseToolProvider):
     """Planner tools driving MicroDuck's on-board locomotion policy on A7Z."""
 
     def __init__(
         self,
-        adapter: MicroDuckAdapter,
+        env: Any,
         *,
         check_cancelled: Callable[[], None] = lambda: None,
     ) -> None:
         super().__init__("microduck.motion")
-        self._adapter = adapter
+        self._env = env
         self._check_cancelled = check_cancelled
 
     @tool(
@@ -188,12 +141,12 @@ class MicroDuckMotionProvider(BaseToolProvider):
         self._check_cancelled()
         operation = current_tool_operation()
         unregister = (
-            operation.on_cancel(lambda: self._adapter.request_stop())
+            operation.on_cancel(lambda: self._env.request_stop())
             if operation is not None
             else (lambda: None)
         )
         try:
-            result = self._adapter.walk(vx, vy, vyaw, duration_s)
+            result = self._env.walk(vx=vx, vy=vy, vyaw=vyaw, duration_s=duration_s)
         finally:
             unregister()
         self._check_cancelled()
@@ -217,8 +170,7 @@ class MicroDuckMotionProvider(BaseToolProvider):
     def set_head(
         self,
         pitch_deg: Annotated[
-            float,
-            Field(ge=HEAD_PITCH_BOUNDS_DEG[0], le=HEAD_PITCH_BOUNDS_DEG[1]),
+            float, Field(ge=HEAD_PITCH_BOUNDS_DEG[0], le=HEAD_PITCH_BOUNDS_DEG[1])
         ] = 0.0,
         yaw_deg: Annotated[
             float, Field(ge=HEAD_YAW_BOUNDS_DEG[0], le=HEAD_YAW_BOUNDS_DEG[1])
@@ -227,8 +179,7 @@ class MicroDuckMotionProvider(BaseToolProvider):
             float, Field(ge=HEAD_ROLL_BOUNDS_DEG[0], le=HEAD_ROLL_BOUNDS_DEG[1])
         ] = 0.0,
         duration_s: Annotated[
-            float,
-            Field(ge=HEAD_DURATION_BOUNDS_S[0], le=HEAD_DURATION_BOUNDS_S[1]),
+            float, Field(ge=HEAD_DURATION_BOUNDS_S[0], le=HEAD_DURATION_BOUNDS_S[1])
         ] = 0.5,
     ) -> ToolResult:
         """Aim MicroDuck's head camera to look around the scene.
@@ -240,7 +191,12 @@ class MicroDuckMotionProvider(BaseToolProvider):
             duration_s: Transition duration in seconds.
         """
         self._check_cancelled()
-        result = self._adapter.set_head(pitch_deg, yaw_deg, roll_deg, duration_s)
+        result = self._env.set_head(
+            pitch_deg=pitch_deg,
+            yaw_deg=yaw_deg,
+            roll_deg=roll_deg,
+            duration_s=duration_s,
+        )
         return ToolResult(
             data={
                 "pitch_deg": pitch_deg,
@@ -264,7 +220,7 @@ class MicroDuckMotionProvider(BaseToolProvider):
                 ``curious``, ``attention``, or ``rest``.
         """
         self._check_cancelled()
-        result = self._adapter.perform_gesture(gesture)
+        result = self._env.perform_gesture(gesture)
         return ToolResult(data={"gesture": result.get("gesture", gesture)})
 
     @tool(
@@ -276,7 +232,7 @@ class MicroDuckMotionProvider(BaseToolProvider):
     )
     def stop_motion(self) -> ToolResult:
         """Immediately halt MicroDuck walking without waiting for active motion."""
-        result = self._adapter.request_stop()
+        result = self._env.request_stop()
         return ToolResult(data={"stopped": bool(result.get("stopped", True))})
 
 
@@ -290,7 +246,7 @@ def build_microduck_toolkit(
     in_memory: bool = False,
     image_delivery: ImageDeliveryPolicy = "all",
 ) -> Toolkit:
-    """Assemble MicroDuck's composable toolkit (vision, motion, optional voice)."""
+    """Assemble MicroDuck's composable toolkit (observation, motion, optional voice)."""
     env = runtime_kwargs["env_client"]
     tts_client = runtime_kwargs.get("tts_client")
     audio_sink = runtime_kwargs.get("audio_sink")
@@ -315,15 +271,10 @@ def build_microduck_toolkit(
         hooks=observation,
     )
     try:
-        adapter.bind_cancel(toolkit.raise_if_cancelled)
         toolkit.mount(observation)
         toolkit.mount(
-            MicroDuckMotionProvider(
-                adapter,
-                check_cancelled=toolkit.raise_if_cancelled,
-            )
+            MicroDuckMotionProvider(env, check_cancelled=toolkit.raise_if_cancelled)
         )
-        toolkit.mount(MicroDuckVisionProvider(store))
         if tts_client is not None and audio_sink is not None:
             toolkit.mount(
                 VoiceToolProvider(

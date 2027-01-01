@@ -18,7 +18,7 @@ from components.tools.voice.audio_server import (
     AlsaAudioBackend,
     AudioServerBackend,
     HttpAudioServer,
-    MockAudioBackend,
+    NullAudioBackend,
     discover_alsa_device,
     parse_alsa_usb_device,
 )
@@ -29,7 +29,11 @@ from components.tools.voice.audio_sink import (
     RecordingResult,
     RemoteAudioSink,
 )
-from components.tools.voice.provider import VoiceToolProvider
+from components.tools.voice.provider import (
+    VoiceToolProvider,
+    add_voice_cli_args,
+    build_voice_runtime,
+)
 from components.tools.voice.tts import (
     DEFAULT_TTS_MODEL,
     DEFAULT_TTS_VOICE,
@@ -46,7 +50,7 @@ __all__ = [
     "DEFAULT_TTS_VOICE",
     "HttpAudioServer",
     "LocalAudioSink",
-    "MockAudioBackend",
+    "NullAudioBackend",
     "PlaybackResult",
     "RecordingResult",
     "RemoteAudioSink",
@@ -54,6 +58,8 @@ __all__ = [
     "StreamingTTSClient",
     "TTSConfig",
     "VoiceToolProvider",
+    "add_voice_cli_args",
+    "build_voice_runtime",
     "discover_alsa_device",
     "parse_alsa_usb_device",
 ]
