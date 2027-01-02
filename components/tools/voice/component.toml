@@ -5,4 +5,5 @@ python = ">=3.10,<3.13"
 
 dependencies = [
   "httpx>=0.27",
+  "websockets>=12",
 ]
