@@ -37,6 +37,7 @@ EXPECTED_ROBOTS = (
     "franka",
     "libero",
     "metaworld",
+    "microduck",
     "robocasa",
     "robodojo",
     "robolab",
@@ -52,6 +53,10 @@ PROMPT_VARIABLES = {
         "instruction": "Reach the visible goal",
         "seed": 0,
         "max_episode_steps": 500,
+        "memory_dir": "/memory",
+    },
+    "microduck": {
+        "instruction": "Walk forward and greet the user",
         "memory_dir": "/memory",
     },
     "yam": {

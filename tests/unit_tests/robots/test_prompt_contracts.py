@@ -46,6 +46,9 @@ _SHARED_ROBO_TOOLS = frozenset(
         "set_gripper",
         "wam_act",
         "reset",
+        "speak",
+        "stop_speaking",
+        "listen",
     }
 )
 
