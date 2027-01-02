@@ -170,6 +170,49 @@ MicroDuck
      --planner api --model anthropic:claude-sonnet-4-6 --reasoning-effort low \
      --task "用中文跟面前的人打个招呼，听听对方说什么并回答。"
 
+实时全双工语音对话
+------------------
+
+若希望像真人聊天一样免提示音自由对话、并支持播报过程中随时打断，``components/tools/voice`` 提供了实时全双工语音管线，包含以下核心模块：
+
+- **板端 WebSocket PCM 音频桥（``duplex_bridge.py``）**：纯标准库（兼容 A7Z Python 3.9+），持续上行 20 ms 16 kHz 麦克风音频并并发下行带 ``epoch`` 编号的 24 kHz 扬声器音频，打断时 ``<35 ms`` 清空 ALSA 播放缓冲。
+- **上位机 AEC3 + Silero VAD + 双流 STT（``realtime/aec_vad.py``）**：WebRTC AEC3/NS 消除散热风扇噪声与扬声器回声，驱动 Silero VAD 精准判别语音与打断；非打断场景将高通滤波与归一化后的未失真原始音频送入 STT，避免强降噪削弱中文轻辅音。
+- **本地快脑 + Antigravity 云端慢脑（``realtime/fast_brain.py``、``realtime/antigravity_brain.py``）**：本地 OpenAI 兼容小模型负责旁听过滤与秒级日常闲聊；遇到复杂知识、视觉细节或用户显式点名（如 *“用 Gemini / Antigravity 回答……”*）时，交由常驻热启动的本地 **Antigravity CLI（``agy``）** 处理。
+- **本地人脸隐私脱敏（``realtime/privacy.py``）**：所有上传云端的相机图像先在上位机本地用 OpenCV YuNet ONNX 检测人脸，并对头部椭圆区域施加不可逆的随机粗块马赛克（检测器不可用时默认 Fail-Closed 整帧脱敏），确保云端不接触原始人脸信息。
+- **显式语言模式与英语老师模式**：支持随时口头持久切换中英文（*“切换成英文”* / *“切换成中文”* / *“Switch back to Chinese”*），以及开启 **英语老师模式**（*“开启英语老师模式”* / *“Act as an English teacher”*）进行带语法润色的英文口语陪练。
+
+1. **在 Radxa Cubie A7Z 上启动全双工音频桥（``8082`` 端口）：**
+
+.. code-block:: bash
+
+   python3 components/tools/voice/duplex_bridge.py \
+     --host 0.0.0.0 --port 8082 \
+     --playback-device auto --capture-device auto
+
+2. **在上位机安装可选实时前端依赖（WebRTC AEC 与 Silero VAD / YuNet ONNX）：**
+
+.. code-block:: bash
+
+   uv pip install aec-audio-processing onnxruntime
+
+3. **在上位机启动实时语音会话**（下例以本机 ``:8000`` OpenAI 兼容 STT/TTS、``:8001`` 本地小模型与本机 ``agy`` 为例，Linux 端替换对应模型名即可）：
+
+.. code-block:: bash
+
+   python -m components.tools.voice.realtime.session \
+     --bridge-ws ws://<A7Z_IP>:8082/audio/duplex \
+     --env-endpoint http://<A7Z_IP>:8080 \
+     --stt-endpoint http://127.0.0.1:8000/v1/audio/transcriptions \
+     --stt-model mlx-community/Qwen3-ASR-1.7B-8bit \
+     --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
+     --zh-tts-model mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit \
+     --en-tts-model mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit \
+     --en-tts-voice aiden \
+     --fast-brain-endpoint http://127.0.0.1:8001/v1/chat/completions \
+     --fast-brain-model mlx-community/Qwen3.5-4B-MLX-4bit \
+     --agy-model gemini-helium-low \
+     --privacy-mode mosaic
+
 查看结果
 --------
 

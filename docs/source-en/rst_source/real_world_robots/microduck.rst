@@ -170,6 +170,49 @@ When standalone ``audio_server.py`` is running on A7Z but motion/camera RPC is n
      --planner api --model anthropic:claude-sonnet-4-6 --reasoning-effort low \
      --task "Greet the person in front of you, listen for their reply, and answer naturally."
 
+Real-Time Full-Duplex Voice Interaction
+---------------------------------------
+
+For hands-free, barge-in-capable conversation without push-to-talk chimes, ``components/tools/voice`` also provides a full-duplex real-time voice pipeline combining:
+
+- **Edge WebSocket PCM bridge (``duplex_bridge.py``):** runs standalone on Radxa Cubie A7Z (Python 3.9+, zero third-party packages), streaming continuous 20 ms 16 kHz microphone frames upstream while accepting epoch-tagged 24 kHz speaker frames downstream with ``<35 ms`` ALSA flush on barge-in.
+- **Host AEC3 + Silero VAD + dual-stream STT (``realtime/aec_vad.py``):** WebRTC AEC3/NS suppresses cooling-fan noise and speaker echo for Silero VAD and barge-in detection, while non-barge-in turns send high-pass-filtered, normalized raw microphone PCM to STT to preserve soft consonants.
+- **Fast/Slow dual-brain routing (``realtime/fast_brain.py``, ``realtime/antigravity_brain.py``):** a local OpenAI-compatible VLM handles attention gating and sub-second casual dialogue, escalating knowledge questions, visual details, or explicit *"Ask Gemini / Antigravity..."* requests to a warm persistent **Antigravity CLI (``agy``)** backend.
+- **Local face anonymization (``realtime/privacy.py``):** every camera frame destined for the cloud passes through local OpenCV YuNet ONNX face detection and irreversible randomized coarse mosaic redaction (fail-closed if the detector is unavailable) before leaving the host.
+- **Explicit voice modes:** switch persistently between Chinese and English (*"切换成英文"* / *"Switch back to Chinese"*), or enable **English Teacher Mode** (*"开启英语老师模式"* / *"Act as an English teacher"*) for spoken English coaching.
+
+1. **Start the full-duplex audio bridge on Radxa Cubie A7Z (port ``8082``):**
+
+.. code-block:: bash
+
+   python3 components/tools/voice/duplex_bridge.py \
+     --host 0.0.0.0 --port 8082 \
+     --playback-device auto --capture-device auto
+
+2. **Install optional host real-time dependencies (AEC + ONNXRuntime for Silero VAD and YuNet):**
+
+.. code-block:: bash
+
+   uv pip install aec-audio-processing onnxruntime
+
+3. **Start the host real-time voice session** (shown with local OpenAI-compatible STT/TTS on ``:8000``, a local fast VLM on ``:8001``, and local Antigravity CLI ``agy``):
+
+.. code-block:: bash
+
+   python -m components.tools.voice.realtime.session \
+     --bridge-ws ws://<A7Z_IP>:8082/audio/duplex \
+     --env-endpoint http://<A7Z_IP>:8080 \
+     --stt-endpoint http://127.0.0.1:8000/v1/audio/transcriptions \
+     --stt-model mlx-community/Qwen3-ASR-1.7B-8bit \
+     --tts-endpoint http://127.0.0.1:8000/v1/audio/speech \
+     --zh-tts-model mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit \
+     --en-tts-model mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit \
+     --en-tts-voice aiden \
+     --fast-brain-endpoint http://127.0.0.1:8001/v1/chat/completions \
+     --fast-brain-model mlx-community/Qwen3.5-4B-MLX-4bit \
+     --agy-model gemini-helium-low \
+     --privacy-mode mosaic
+
 View Results
 ------------
 
