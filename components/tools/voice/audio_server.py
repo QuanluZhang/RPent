@@ -92,6 +92,65 @@ def _pcm16_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def _chunk_ac_rms(pcm16_chunk: bytes) -> float:
+    """Compute DC-removed RMS of a mono signed 16-bit PCM chunk."""
+    count = len(pcm16_chunk) // 2
+    if count == 0:
+        return 0.0
+    samples = struct.unpack(f"<{count}h", pcm16_chunk[: count * 2])
+    mean = sum(samples) / count
+    return math.sqrt(sum((s - mean) ** 2 for s in samples) / count)
+
+
+class _AcRmsVad:
+    """Zero-dependency adaptive AC-RMS silence detector for early recording stop."""
+
+    def __init__(
+        self,
+        *,
+        silence_s: float,
+        chunk_s: float = 0.1,
+        warmup_s: float = 0.4,
+        min_speech_s: float = 0.2,
+    ) -> None:
+        self._silence_chunks = max(1, int(round(silence_s / chunk_s)))
+        self._warmup_chunks = max(1, int(round(warmup_s / chunk_s)))
+        self._min_speech_chunks = max(1, int(round(min_speech_s / chunk_s)))
+        self._seen = 0
+        self._noise_floor: float | None = None
+        self._speech_streak = 0
+        self._speech_detected = False
+        self._silence_streak = 0
+
+    def feed(self, pcm16_chunk: bytes) -> bool:
+        """Process one PCM chunk; return ``True`` when speech ended and recording can stop."""
+        rms = _chunk_ac_rms(pcm16_chunk)
+        self._seen += 1
+        if self._seen <= self._warmup_chunks:
+            self._noise_floor = (
+                rms if self._noise_floor is None else min(self._noise_floor, rms)
+            )
+            return False
+        floor = self._noise_floor if self._noise_floor is not None else rms
+        speech_thresh = max(floor * 1.8 + 15.0, 35.0)
+        quiet_thresh = max(floor * 1.35 + 10.0, 25.0)
+        if not self._speech_detected:
+            if rms >= speech_thresh:
+                self._speech_streak += 1
+                if self._speech_streak >= self._min_speech_chunks:
+                    self._speech_detected = True
+                    self._silence_streak = 0
+            else:
+                self._speech_streak = 0
+                self._noise_floor = floor * 0.9 + rms * 0.1
+            return False
+        if rms <= quiet_thresh:
+            self._silence_streak += 1
+            return self._silence_streak >= self._silence_chunks
+        self._silence_streak = 0
+        return False
+
+
 def _listen_cue_wav(sample_rate: int = 16000) -> bytes:
     """Generate a soft 80 ms 880 Hz chime WAV played right before opening the mic."""
     frames = max(1, int(round(0.08 * sample_rate)))
@@ -188,10 +247,12 @@ class AlsaAudioBackend:
         playback_device: str | None = None,
         capture_device: str | None = None,
         pcm_sample_rate: int = 24000,
+        vad_silence_s: float = 0.0,
     ) -> None:
         self._playback_device = self._resolve_device(playback_device, "playback")
         self._capture_device = self._resolve_device(capture_device, "capture")
         self._pcm_sample_rate = pcm_sample_rate
+        self._vad_silence_s = max(0.0, float(vad_silence_s))
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._rec_proc: subprocess.Popen[bytes] | None = None
@@ -216,6 +277,11 @@ class AlsaAudioBackend:
     def capture_device(self) -> str | None:
         """Resolved ALSA capture device string, or ``None`` for system default."""
         return self._capture_device
+
+    @property
+    def vad_silence_s(self) -> float:
+        """Trailing silence window (seconds) for early VAD stop, or ``0.0`` if disabled."""
+        return self._vad_silence_s
 
     @staticmethod
     def _require_bin(name: str) -> str:
@@ -329,11 +395,12 @@ class AlsaAudioBackend:
         stop_event: threading.Event | None = None,
     ) -> bytes:
         seconds = max(1, int(round(duration_s)))
+        use_vad = self._vad_silence_s > 0.0 and duration_s >= 1.0
         cmd = [
             self._require_bin("arecord"),
             "-q",
             "-t",
-            "wav",
+            "raw" if use_vad else "wav",
             "-f",
             "S16_LE",
             "-r",
@@ -357,17 +424,58 @@ class AlsaAudioBackend:
             if stop_event is not None and stop_event.is_set():
                 self._terminate(proc)
                 raise InterruptedError("recording interrupted")
-            stdout, stderr = proc.communicate(timeout=seconds + 10.0)
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError("recording interrupted")
-            if proc.returncode != 0:
-                detail = stderr.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"arecord failed (exit {proc.returncode}): {detail}")
-            return stdout
+            if not use_vad:
+                stdout, stderr = proc.communicate(timeout=seconds + 10.0)
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("recording interrupted")
+                if proc.returncode != 0:
+                    detail = stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(
+                        f"arecord failed (exit {proc.returncode}): {detail}"
+                    )
+                return stdout
+
+            assert proc.stdout is not None
+            chunk_s = 0.1
+            chunk_bytes = max(2, int(round(sample_rate * chunk_s)) * 2)
+            max_bytes = max(chunk_bytes, int(round(duration_s * sample_rate)) * 2)
+            vad = _AcRmsVad(silence_s=self._vad_silence_s, chunk_s=chunk_s)
+            pcm = bytearray()
+            stopped_early = False
+            while len(pcm) < max_bytes:
+                if stop_event is not None and stop_event.is_set():
+                    self._terminate(proc)
+                    raise InterruptedError("recording interrupted")
+                chunk = proc.stdout.read(min(chunk_bytes, max_bytes - len(pcm)))
+                if not chunk:
+                    break
+                pcm.extend(chunk)
+                if vad.feed(chunk):
+                    stopped_early = True
+                    break
+            if stopped_early:
+                self._terminate(proc)
+            else:
+                stderr = proc.stderr.read() if proc.stderr is not None else b""
+                rc = proc.wait(timeout=5.0)
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("recording interrupted")
+                if rc != 0 and not pcm:
+                    detail = stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"arecord failed (exit {rc}): {detail}")
+            if not pcm:
+                raise RuntimeError("arecord produced no audio samples")
+            return _pcm16_wav(bytes(pcm), sample_rate=sample_rate)
         except subprocess.TimeoutExpired:
             self._terminate(proc)
             raise
         finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             with self._lock:
                 if self._rec_proc is proc:
                     self._rec_proc = None
@@ -587,6 +695,7 @@ class HttpAudioServer:
                 if isinstance(server.backend, AlsaAudioBackend):
                     payload["playback_device"] = server.backend.playback_device
                     payload["capture_device"] = server.backend.capture_device
+                    payload["vad_silence_s"] = server.backend.vad_silence_s
                 self._send_json(HTTPStatus.OK, payload)
 
             def do_POST(self) -> None:
@@ -640,10 +749,16 @@ class HttpAudioServer:
                         return
                     try:
                         wav_bytes = server._handle_listen(duration_s)
+                        actual_dur = duration_s
+                        if len(wav_bytes) > 44 and wav_bytes[:4] == b"RIFF":
+                            actual_dur = round(
+                                (len(wav_bytes) - 44) / (server.sample_rate * 2.0), 3
+                            )
                         self.send_response(HTTPStatus.OK)
                         self.send_header("Content-Type", "audio/wav")
                         self.send_header("Content-Length", str(len(wav_bytes)))
                         self.send_header("X-Sample-Rate", str(server.sample_rate))
+                        self.send_header("X-Duration-Seconds", f"{actual_dur:.3f}")
                         self.end_headers()
                         self.wfile.write(wav_bytes)
                     except InterruptedError:
@@ -703,6 +818,12 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Play a short chime right before opening the microphone on /audio/listen.",
     )
+    parser.add_argument(
+        "--vad-silence-s",
+        type=float,
+        default=0.0,
+        help="Stop /audio/listen early after this many seconds of post-speech silence (0 disables).",
+    )
     args = parser.parse_args(argv)
     backend: AudioServerBackend = (
         NullAudioBackend()
@@ -711,6 +832,7 @@ def main(argv: list[str] | None = None) -> None:
             playback_device=args.alsa_playback_device,
             capture_device=args.alsa_capture_device,
             pcm_sample_rate=args.pcm_sample_rate,
+            vad_silence_s=args.vad_silence_s,
         )
     )
     server = HttpAudioServer(

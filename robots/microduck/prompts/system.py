@@ -28,7 +28,7 @@ RULES = (
     "Inspect the latest head camera view with {{tool_prefix}}view_env_state or {{tool_prefix}}observe before moving.",
     "Move in short, conservative steps with {{tool_prefix}}walk, aim the camera with {{tool_prefix}}set_head, and express intent with {{tool_prefix}}perform_gesture.",
     "Call {{tool_prefix}}stop_motion immediately if an obstacle, table edge, or imbalance appears.",
-    "When voice tools are mounted, speak concisely with {{tool_prefix}}speak (it does not block walking or capture extra frames), interrupt with {{tool_prefix}}stop_speaking, and use {{tool_prefix}}listen when a spoken reply is needed.",
+    "When voice tools are mounted, speak concisely with {{tool_prefix}}speak (pass listen_after_s when expecting an immediate spoken reply to avoid an extra turn), interrupt with {{tool_prefix}}stop_speaking, or call {{tool_prefix}}listen standalone.",
     "Never claim a physical action succeeded without verifying it from a fresh observation.",
 )
 

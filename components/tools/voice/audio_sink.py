@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,9 +189,12 @@ class RemoteAudioSink:
                 f"{response.text.strip()}"
             )
         sample_rate = int(response.headers.get("X-Sample-Rate", "16000"))
+        actual_duration = float(
+            response.headers.get("X-Duration-Seconds", f"{float(duration_s):.3f}")
+        )
         return RecordingResult(
             wav_bytes=response.content,
-            duration_s=float(duration_s),
+            duration_s=actual_duration,
             sample_rate=sample_rate,
             backend="remote_http",
         )
@@ -241,16 +245,34 @@ class LocalAudioSink:
             self.stop()
         total_bytes = 0
         chunk_count = 0
-        with tempfile.NamedTemporaryFile(
-            suffix=f".{audio_format}", prefix="rpent-tts-", delete=False
-        ) as handle:
-            tmp_path = Path(handle.name)
+        if audio_format == "pcm":
+            pcm_buf = bytearray()
             for chunk in chunks:
                 if not chunk:
                     continue
-                handle.write(chunk)
+                pcm_buf.extend(chunk)
                 total_bytes += len(chunk)
                 chunk_count += 1
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav", prefix="rpent-tts-", delete=False
+            ) as handle:
+                tmp_path = Path(handle.name)
+            with wave.open(str(tmp_path), "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(24000)
+                wav.writeframes(bytes(pcm_buf))
+        else:
+            with tempfile.NamedTemporaryFile(
+                suffix=f".{audio_format}", prefix="rpent-tts-", delete=False
+            ) as handle:
+                tmp_path = Path(handle.name)
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    total_bytes += len(chunk)
+                    chunk_count += 1
         try:
             cmd = self._player_command(tmp_path)
             with self._lock:

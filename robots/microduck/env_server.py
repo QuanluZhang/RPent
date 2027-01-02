@@ -255,6 +255,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Play a short chime right before opening the microphone on /audio/listen.",
     )
+    parser.add_argument(
+        "--vad-silence-s",
+        type=float,
+        default=0.0,
+        help="Stop /audio/listen early after post-speech silence seconds (0 disables).",
+    )
     parser.add_argument("--parent-watch", action="store_true")
     return parser
 
@@ -287,6 +293,7 @@ def main(argv: list[str] | None = None) -> None:
             else AlsaAudioBackend(
                 playback_device=args.alsa_playback_device,
                 capture_device=args.alsa_capture_device,
+                vad_silence_s=args.vad_silence_s,
             )
         )
         audio_server = HttpAudioServer(

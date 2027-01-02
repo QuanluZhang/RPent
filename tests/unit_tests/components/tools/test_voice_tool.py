@@ -521,3 +521,59 @@ def test_parse_alsa_usb_device_and_stt_ndjson_and_aplay_error(monkeypatch) -> No
         alsa.play_stream(
             [b"RIFF-data"], audio_format="wav", stop_event=threading.Event()
         )
+
+
+def test_streaming_pcm_payload_speak_listen_after_and_vad(tmp_path: Path) -> None:
+    import struct
+
+    from components.tools.voice.audio_server import _AcRmsVad
+
+    pcm_chunks = [b"\x01\x00" * 16, b"\x02\x00" * 16]
+    backend = FakeAudioBackend(canned_wav=b"RIFF-followup-wav")
+    with (
+        _fake_speech_server(pcm_chunks, transcript="any apples?") as (
+            tts_base,
+            requests,
+        ),
+        _running_audio_server(backend) as (_server, sink),
+    ):
+        tts = StreamingTTSClient(
+            TTSConfig(
+                endpoint=f"{tts_base}/v1/audio/speech",
+                model="tts-1",
+                voice="alloy",
+                response_format="pcm",
+                stream=True,
+                streaming_interval=0.6,
+            )
+        )
+        stt = STTClient(f"{tts_base}/v1/audio/transcriptions")
+        provider = VoiceToolProvider(
+            tts_client=tts, audio_sink=sink, stt_client=stt, output_dir=tmp_path
+        )
+        try:
+            res = provider.speak("Ask me anything!", listen_after_s=1.5)
+            assert res.data["spoken"] is True
+            assert res.data["recorded"] is True
+            assert res.data["transcript"] == "any apples?"
+            assert (
+                Path(res.data["listen_audio_path"]).read_bytes() == b"RIFF-followup-wav"
+            )
+            req_json = requests[0]["json"]
+            assert req_json["response_format"] == "pcm"
+            assert req_json["stream"] is True
+            assert req_json["streaming_interval"] == 0.6
+        finally:
+            provider.close()
+
+    # Pure-Python AC-RMS VAD: never stops during pure silence, stops early after speech+silence.
+    vad = _AcRmsVad(silence_s=0.3, chunk_s=0.1, warmup_s=0.2, min_speech_s=0.2)
+    quiet = struct.pack("<160h", *([10, -10] * 80))
+    loud = struct.pack("<160h", *([600, -600] * 80))
+    for _ in range(10):
+        assert vad.feed(quiet) is False
+    assert vad.feed(loud) is False
+    assert vad.feed(loud) is False
+    assert vad.feed(quiet) is False
+    assert vad.feed(quiet) is False
+    assert vad.feed(quiet) is True

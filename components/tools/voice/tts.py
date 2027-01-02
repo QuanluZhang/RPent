@@ -53,6 +53,8 @@ class TTSConfig:
     response_format: ResponseFormat = "wav"
     speed: float = 1.0
     instruct: str | None = None
+    stream: bool = False
+    streaming_interval: float | None = None
     api_key: str | None = None
     api_key_env: str | None = None
     timeout_s: float = 60.0
@@ -113,13 +115,19 @@ class StreamingTTSClient:
         payload: dict[str, object] = {
             "model": self.config.model,
             "input": cleaned,
-            "voice": voice or self.config.voice,
             "response_format": response_format or self.config.response_format,
             "speed": float(self.config.speed if speed is None else speed),
         }
+        effective_voice = self.config.voice if voice is None else voice
+        if effective_voice:
+            payload["voice"] = effective_voice
         effective_instruct = self.config.instruct if instruct is None else instruct
         if effective_instruct:
             payload["instruct"] = effective_instruct
+        if self.config.stream:
+            payload["stream"] = True
+            if self.config.streaming_interval is not None:
+                payload["streaming_interval"] = float(self.config.streaming_interval)
 
         with self._client.stream(
             "POST",

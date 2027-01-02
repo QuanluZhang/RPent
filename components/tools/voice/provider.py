@@ -70,6 +70,22 @@ def add_voice_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Default TTS speaker voice.",
     )
     parser.add_argument(
+        "--tts-format",
+        choices=("wav", "pcm"),
+        default=os.environ.get("RPENT_TTS_FORMAT", "wav"),
+        help="Audio format requested from /v1/audio/speech (use 'pcm' with --tts-stream).",
+    )
+    parser.add_argument(
+        "--tts-stream",
+        action="store_true",
+        help="Request incremental chunked TTS streaming (low first-audio latency).",
+    )
+    parser.add_argument(
+        "--tts-instruct",
+        default=os.environ.get("RPENT_TTS_INSTRUCT"),
+        help="Optional default voice style instruction for models that support it.",
+    )
+    parser.add_argument(
         "--stt-endpoint",
         default=os.environ.get("RPENT_STT_ENDPOINT"),
         help="Optional OpenAI-compatible /v1/audio/transcriptions URL for listen().",
@@ -92,11 +108,17 @@ def build_voice_runtime(
     audio_endpoint: str | None,
 ) -> dict[str, Any]:
     """Construct ``tts_client``, ``audio_sink``, and optional ``stt_client``."""
+    tts_fmt = getattr(args, "tts_format", "wav") or "wav"
+    tts_stream = bool(getattr(args, "tts_stream", False))
     tts_client = StreamingTTSClient(
         TTSConfig(
             endpoint=args.tts_endpoint,
             model=args.tts_model,
             voice=args.tts_voice,
+            response_format=tts_fmt,
+            instruct=getattr(args, "tts_instruct", None),
+            stream=tts_stream,
+            streaming_interval=0.6 if tts_stream else None,
             api_key_env="RPENT_TTS_API_KEY",
         )
     )
@@ -203,6 +225,61 @@ class VoiceToolProvider(BaseToolProvider):
                 handle.write(chunk)
                 yield chunk
 
+    def _capture_and_transcribe(
+        self,
+        *,
+        duration_s: float,
+        operation: Any,
+    ) -> dict[str, Any]:
+        cancel_event = operation.cancel_event if operation is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolCancelled("listening interrupted")
+
+        unregister = (
+            operation.on_cancel(lambda: self._sink.stop(include_recording=True))
+            if operation is not None
+            else (lambda: None)
+        )
+        try:
+            recording = self._sink.listen(duration_s=duration_s)
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolCancelled("listening interrupted")
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolCancelled("listening interrupted") from None
+            raise
+        finally:
+            unregister()
+
+        audio_path: Path | None = None
+        if self._audio_dir is not None:
+            with self._recording_seq_lock:
+                self._recording_seq += 1
+                seq = self._recording_seq
+            self._audio_dir.mkdir(parents=True, exist_ok=True)
+            audio_path = self._audio_dir / f"listen_{seq:04d}.wav"
+            audio_path.write_bytes(recording.wav_bytes)
+
+        payload: dict[str, Any] = {
+            "recorded": True,
+            "duration_s": recording.duration_s,
+            "sample_rate": recording.sample_rate,
+            "bytes_recorded": len(recording.wav_bytes),
+            "backend": recording.backend,
+        }
+        if audio_path is not None:
+            payload["audio_path"] = str(audio_path)
+        if self._stt is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolCancelled("listening interrupted")
+            payload["transcript"] = self._stt.transcribe(recording.wav_bytes)
+        else:
+            payload["transcript"] = None
+            payload["note"] = (
+                "No STT endpoint configured; raw audio saved for inspection."
+            )
+        return payload
+
     @tool(
         readonly=False,
         lock_group=None,
@@ -217,6 +294,7 @@ class VoiceToolProvider(BaseToolProvider):
         voice: str | None = None,
         speed: Annotated[float | None, Field(ge=0.5, le=2.0)] = None,
         instruct: str | None = None,
+        listen_after_s: Annotated[float | None, Field(gt=0.2, le=15.0)] = None,
     ) -> ToolResult:
         """Synthesize text via streaming TTS and play it on the robot speaker.
 
@@ -226,6 +304,8 @@ class VoiceToolProvider(BaseToolProvider):
             voice: Optional speaker voice override.
             speed: Optional speaking speed multiplier in [0.5, 2.0].
             instruct: Optional style instruction for models that support it.
+            listen_after_s: Optional follow-up microphone capture window (seconds)
+                run immediately after playback finishes to avoid an extra LLM turn.
         """
         operation = current_tool_operation()
         cancel_event = operation.cancel_event if operation is not None else None
@@ -279,6 +359,17 @@ class VoiceToolProvider(BaseToolProvider):
         }
         if audio_path is not None:
             payload["audio_path"] = str(audio_path)
+        if listen_after_s is not None and self._include_listen:
+            listen_data = self._capture_and_transcribe(
+                duration_s=listen_after_s, operation=operation
+            )
+            payload["recorded"] = listen_data["recorded"]
+            payload["listen_duration_s"] = listen_data["duration_s"]
+            payload["transcript"] = listen_data["transcript"]
+            if "audio_path" in listen_data:
+                payload["listen_audio_path"] = listen_data["audio_path"]
+            if "note" in listen_data:
+                payload["listen_note"] = listen_data["note"]
         return ToolResult(data=payload)
 
     @tool(
@@ -308,52 +399,7 @@ class VoiceToolProvider(BaseToolProvider):
         Args:
             duration_s: Recording window in seconds (0.2 to 15.0).
         """
-        operation = current_tool_operation()
-        cancel_event = operation.cancel_event if operation is not None else None
-        if cancel_event is not None and cancel_event.is_set():
-            raise ToolCancelled("listening interrupted")
-
-        unregister = (
-            operation.on_cancel(lambda: self._sink.stop(include_recording=True))
-            if operation is not None
-            else (lambda: None)
+        payload = self._capture_and_transcribe(
+            duration_s=duration_s, operation=current_tool_operation()
         )
-        try:
-            recording = self._sink.listen(duration_s=duration_s)
-            if cancel_event is not None and cancel_event.is_set():
-                raise ToolCancelled("listening interrupted")
-        except Exception:
-            if cancel_event is not None and cancel_event.is_set():
-                raise ToolCancelled("listening interrupted") from None
-            raise
-        finally:
-            unregister()
-
-        audio_path: Path | None = None
-        if self._audio_dir is not None:
-            with self._recording_seq_lock:
-                self._recording_seq += 1
-                seq = self._recording_seq
-            self._audio_dir.mkdir(parents=True, exist_ok=True)
-            audio_path = self._audio_dir / f"listen_{seq:04d}.wav"
-            audio_path.write_bytes(recording.wav_bytes)
-
-        payload: dict[str, Any] = {
-            "recorded": True,
-            "duration_s": recording.duration_s,
-            "sample_rate": recording.sample_rate,
-            "bytes_recorded": len(recording.wav_bytes),
-            "backend": recording.backend,
-        }
-        if audio_path is not None:
-            payload["audio_path"] = str(audio_path)
-        if self._stt is not None:
-            if cancel_event is not None and cancel_event.is_set():
-                raise ToolCancelled("listening interrupted")
-            payload["transcript"] = self._stt.transcribe(recording.wav_bytes)
-        else:
-            payload["transcript"] = None
-            payload["note"] = (
-                "No STT endpoint configured; raw audio saved for inspection."
-            )
         return ToolResult(data=payload)
